@@ -265,7 +265,7 @@ main.with-panel { grid-template-columns: 290px minmax(0, 1fr) 420px; }
 [data-status="waiting"] > .status-line { color: #CDBBF7; }
 .p-body dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0; font-size: 13px; }
 .p-body dt { color: var(--faint); }
-.p-body dd { margin: 0; overflow: hidden; text-overflow: ellipsis; word-break: break-all; }
+.p-body dd { margin: 0; overflow: hidden; text-overflow: ellipsis; overflow-wrap: anywhere; }
 .p-body h3 { font: 14px var(--f-label); color: var(--faint); margin-top: 4px; }
 .divider { border: 0; border-top: 1px solid var(--line-soft); margin: 2px 0; width: 100%; }
 .help { color: var(--faint); font-size: 13px; margin: 0; }

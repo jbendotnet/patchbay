@@ -4,6 +4,10 @@ See what your Claude Code agents are doing, live: every session, the helpers (su
 
 Patchbay is a single Node process with no dependencies. It reads the transcripts Claude Code (and Codex) already write on your computer and shows them in your browser. It only reads: it never starts, stops or changes an agent, and nothing leaves your machine.
 
+![A lead agent hands work to three helpers, one of which starts its own helper; their tools, shell commands and a background test suite light up as they run](docs/media/videos/02-live-team.gif)
+
+<sub>All screenshots and recordings use made-up demo projects. Full-quality MP4s are in [`docs/media/videos`](docs/media/videos).</sub>
+
 ## Quick start
 
 You need [Node.js](https://nodejs.org) 20 or later, and Claude Code or Codex sessions on the same computer.
@@ -32,7 +36,11 @@ npx github:ktataa/patchbay
 
 **Every prompt is a run.** The bar at the bottom lists one run per prompt you sent. Pick one to replay it: play, pause, scrub, speed from 1× to 256×. Helpers, tools and processes appear when they started and light up at every call. **Live** brings you back to now.
 
+![Replaying a run: helpers pop in as they were started, then jumping to a moment with the scrubber](docs/media/videos/04-replay.gif)
+
 **Exactly what happened.** Click any card for the details: an agent's steps in order (click one for the exact command and its output) and its conversation; every call made to a tool; the full command of a process and how it ended.
+
+![Opening an agent, one of its steps, its Terminal tool and a background command](docs/media/videos/03-details.gif)
 
 **Patterns.** Press **Patterns** (or `P`) to scan your sessions of the last 60 days for work that keeps coming back:
 
@@ -42,6 +50,8 @@ npx github:ktataa/patchbay
 - *Prompts you keep sending*: long requests typed again and again, worth turning into a skill or a slash command.
 
 Every line is evidence: click it to open that session and replay the moment it happened. The matching is deliberately simple, so read each line before acting on it.
+
+![Patterns: a project re-learned in three sessions, corrections, an error that keeps coming back, then a correction opened as a replay](docs/media/videos/05-patterns.gif)
 
 **Keys:** `P` patterns, `↑` `↓` sessions, `[` `]` previous and next run, `Space` play or pause, `F` fit, `+` `-` zoom, `Esc` close or go back.
 

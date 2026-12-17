@@ -249,7 +249,9 @@ function apply(op) {
     S.graphKey = null;
     invalidate(...ALL);
   } else if (op.op === 'agent') {
+    const before = S.agents.get(op.a.id)?.status;
     S.agents.set(op.a.id, op.a);
+    if (op.a.id === S.sel && before === 'working' && op.a.status !== 'working') { clearTimeout(S.histT); S.histT = setTimeout(() => loadHistory(S.sel), 1000); }
     soon('side', 'top', 'home');
     if (S.sel && inTree(op.a.id)) soon('canvas', 'panel', 'runs');
   } else if (op.op === 'ev') {
@@ -328,7 +330,7 @@ function renderRuns() {
   let html = `<span class="label">Runs</span>`;
   if (!H || (H.loading && !H.runs.length)) html += '<span class="label">Loading the history…</span>';
   else if (!H.runs.length) html += '<span class="label">No runs yet</span>';
-  else html += H.runs.map(r => `<button class="rchip${S.run === r.i ? ' sel' : ''}" data-run="${r.i}" title="${esc(cut(r.prompt, 300))}"><b><span>${clock(r.t0)}</span><span>${dur(r.t1 - r.t0)}</span>${r.helpers ? `<span>${plural(r.helpers, 'helper')}</span>` : ''}</b><span>${esc(cut(r.prompt, 60) || 'Run')}</span></button>`).join('');
+  else html += H.runs.map(r => `<button class="rchip${S.run === r.i ? ' sel' : ''}" data-run="${r.i}" title="${esc(cut(r.prompt, 300))}"><b><span>${clock(r.t0)}</span><span>${r.i === H.runs.length - 1 && a && effective(a) === 'working' ? 'running now' : dur(r.t1 - r.t0)}</span>${r.helpers ? `<span>${plural(r.helpers, 'helper')}</span>` : ''}</b><span>${esc(cut(r.prompt, 60) || 'Run')}</span></button>`).join('');
   html += live;
   if (el._html !== html) {
     const atEnd = el.scrollLeft + el.clientWidth >= el.scrollWidth - 30;
@@ -408,8 +410,8 @@ function renderTop() {
       <span class="grow"></span><span class="meta">${esc(base(a.cwd))}, last active ${ago(a.lastTs)}</span>
       ${r ? '<button data-run="live">Back to live</button>' : patBtn}`;
   } else {
-    const all = [...S.agents.values()], working = all.filter(x => display(x) === 'working').length;
-    html = `${brand}<span class="crumb">/</span><span class="top-title">All agents</span><span class="grow"></span><span class="meta">${plural(working, 'agent')} working right now</span>${patBtn}`;
+    const working = [...S.agents.values()].filter(isTop).filter(x => effective(x) === 'working').length;
+    html = `${brand}<span class="crumb">/</span><span class="top-title">All agents</span><span class="grow"></span><span class="meta">${plural(working, 'session')} working right now</span>${patBtn}`;
   }
   const top = $('#top');
   if (top._html !== html) { top.innerHTML = html; top._html = html; }
@@ -524,7 +526,7 @@ function renderPatterns() {
           p.explores.length && `${plural(p.explores.length, 'session')} opened with 10 or more reads and searches.`,
           md ? `Its CLAUDE.md last changed on ${day(md)}${p.scansAfter ? `, and you still asked for ${plural(p.scansAfter, 'scan')} after that` : ''}.` : 'This project has no CLAUDE.md, so every session starts from zero.',
           cmp && `Reads and searches in a session's first run: ${p.before.avg} on average before that change, ${p.after.avg} after (${p.before.n} and ${p.after.n} sessions). An indication, not proof: sessions differ.`])
-        + (p.files.length ? `<div class="pt-files"><span>Read again in ${p.files[0][1]}+ sessions</span>${p.files.map(([f, n]) => `<code title="Read in ${n} sessions">${esc(f)}</code>`).join('')}</div>` : '')
+        + (p.files.length ? `<div class="pt-files"><span>Read again in ${p.files[p.files.length - 1][1]}+ sessions</span>${p.files.map(([f, n]) => `<code title="Read in ${n} sessions">${esc(f)}</code>`).join('')}</div>` : '')
         + fix(!md ? 'Run <code>/init</code> once in this project, then add what the agents kept looking up.' : p.scansAfter ? 'Its CLAUDE.md is missing what the agents look for. Add what they kept reading and what each part is for.' : 'Check that its CLAUDE.md covers what the agents keep looking up.')
         + evList('r:' + p.cwd, ev, e => e.d));
     });
