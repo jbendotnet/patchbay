@@ -1,0 +1,107 @@
+# Patchbay
+
+See what your Claude Code agents are doing, live: every session, the helpers (subagents) it started, the tools and commands each one is running, and what it is waiting for. Replay any prompt you sent as an animation, and find the work your agents keep redoing from one session to the next.
+
+Patchbay is a single Node process with no dependencies. It reads the transcripts Claude Code (and Codex) already write on your computer and shows them in your browser. It only reads: it never starts, stops or changes an agent, and nothing leaves your machine.
+
+## Quick start
+
+You need [Node.js](https://nodejs.org) 20 or later, and Claude Code or Codex sessions on the same computer.
+
+```bash
+git clone https://github.com/ktataa/patchbay.git
+cd patchbay
+npm start
+```
+
+Open <http://localhost:4317>. There is nothing to install and no build step.
+
+Or run it straight from GitHub, without cloning:
+
+```bash
+npx github:ktataa/patchbay
+```
+
+## What you see
+
+**Sessions, by project.** The sidebar lists the sessions on this computer from the last 24 hours, grouped by project folder. A light shows each one's state: amber working, teal finished, violet needs you (a question or a plan to approve), grey went quiet. Sessions waiting for you are pinned on top.
+
+**One session as a graph.** Pick a session to see it left to right: your prompt, the lead agent, and the helpers it started (and theirs), each connection labelled with the task it handed over. Every card says, in plain words, what that agent is doing right now, how long it has been at it, and its last few actions.
+
+**Tools and processes.** Under each agent hang the tools it used in its current turn, one node per kind: Terminal, Read files, Edit files, Search code, Web, each MCP server by name, Skills, To-do list. A call in flight lights its line; the result flashes back green, or red if it failed. Background commands, watchers and shell commands that run 5 seconds or more get their own node beside the agent, with a line that reads *waiting for it* while the agent waits.
+
+**Every prompt is a run.** The bar at the bottom lists one run per prompt you sent. Pick one to replay it: play, pause, scrub, speed from 1× to 256×. Helpers, tools and processes appear when they started and light up at every call. **Live** brings you back to now.
+
+**Exactly what happened.** Click any card for the details: an agent's steps in order (click one for the exact command and its output) and its conversation; every call made to a tool; the full command of a process and how it ended.
+
+**Patterns.** Press **Patterns** (or `P`) to scan your sessions of the last 60 days for work that keeps coming back:
+
+- *Re-learning the project*: scans you keep asking for, files read again in session after session, and whether the project has a `CLAUDE.md`.
+- *What you keep correcting*: follow-ups that set the agent straight ("no…", "actually…", "instead…"), each with what the agent had just said.
+- *Errors that keep coming back*: the same error in several sessions, with the fact the agents are missing.
+- *Prompts you keep sending*: long requests typed again and again, worth turning into a skill or a slash command.
+
+Every line is evidence: click it to open that session and replay the moment it happened. The matching is deliberately simple, so read each line before acting on it.
+
+**Keys:** `P` patterns, `↑` `↓` sessions, `[` `]` previous and next run, `Space` play or pause, `F` fit, `+` `-` zoom, `Esc` close or go back.
+
+## Configuration
+
+All optional, as environment variables:
+
+| Variable | Default | What it does |
+|---|---|---|
+| `PORT` | `4317` | Port to listen on (always on `127.0.0.1`). |
+| `LOOKBACK_HOURS` | `24` | How far back to list sessions at startup. |
+| `PATTERN_DAYS` | `60` | How far back Patterns looks. |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Where Claude Code keeps its data, if you moved it. |
+| `CODEX_HOME` | `~/.codex` | Where Codex keeps its data, if you moved it. |
+
+```bash
+PORT=5000 LOOKBACK_HOURS=48 npm start
+```
+
+## Privacy and security
+
+Your transcripts hold your prompts, your code and whatever your agents read, so Patchbay treats them as private:
+
+- It listens on `127.0.0.1` only, and answers only to `localhost` (this blocks DNS rebinding).
+- It refuses anything but reads, and refuses requests made by other websites open in your browser.
+- The page runs only its own script (a strict Content Security Policy), and all transcript text is escaped before display.
+- It makes no network requests of its own and writes nothing to disk. Your browser only remembers your view (selected session, folded projects, zoom).
+
+Do not expose its port to a network: anyone who can reach it can read your transcripts.
+
+## How it works
+
+`server.js` watches `~/.claude/projects` (each session, and its helpers in `subagents/`) and `~/.codex/sessions`, parses new transcript lines as they are written, and streams the changes to the page over Server-Sent Events. A session's full history is read on demand when you open it, to build its runs. `patterns.js` scans weeks of history in a worker thread, so the live view never stalls. `public/` is the page: plain HTML, CSS and JavaScript.
+
+## Limits
+
+- **Transcripts are an internal format.** Claude Code does not document them, and an update may change them and break parts of the picture until Patchbay catches up.
+- **Codex support is basic.** Codex sessions are listed and followed live, but helpers, background commands and Patterns are Claude Code only.
+- **Tested on macOS.** Linux should work (Node 20+ watches folders recursively there too); Windows is untested.
+- **A background command counts as awaited for its first 30 minutes.** A test suite and a dev server look the same in a transcript.
+- **Long sessions:** a session's history is read up to its last 40 MB.
+
+## Development
+
+```bash
+npm test     # parser and Patterns self-checks
+```
+
+| File | Role |
+|---|---|
+| `server.js` | Finds and tails transcripts, keeps each agent's state, serves the page and its data. |
+| `patterns.js` | Reads weeks of history and finds what repeats (runs in a worker thread). |
+| `public/app.js` | The page: sidebar, graph, replay, panel, Patterns. |
+| `public/style.css`, `public/index.html` | Look and layout. |
+| `test.js` | Self-checks on made-up transcripts. |
+
+There is no framework and no build: edit a file and reload the page (restart `npm start` after changing the server).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
+
+Patchbay is an independent project, not affiliated with Anthropic or OpenAI. Claude Code and Codex are their respective owners' products.

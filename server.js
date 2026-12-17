@@ -1,0 +1,456 @@
+#!/usr/bin/env node
+// Patchbay: see what your Claude Code and Codex agents are doing, live, and how they relate. Read-only. Zero dependencies.
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { Worker } = require('worker_threads');
+
+const PORT = +process.env.PORT || 4317;
+const HOME = os.homedir();
+// Same overrides as the tools themselves: CLAUDE_CONFIG_DIR for Claude Code, CODEX_HOME for Codex.
+const CLAUDE_ROOT = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects');
+const CODEX_ROOT = path.join(process.env.CODEX_HOME || path.join(HOME, '.codex'), 'sessions');
+const LOOKBACK_MS = (+process.env.LOOKBACK_HOURS || 24) * 3600e3;
+const TAIL_BYTES = 512 * 1024;
+const MAX_EVENTS = 400;
+const SNAP_EVENTS = 60;
+const PUBLIC = path.join(__dirname, 'public');
+const PATTERN_DAYS = +process.env.PATTERN_DAYS || 60;
+
+// ---------- state ----------
+const agents = new Map();    // id -> agent (events kept on the object, stripped for the wire)
+const toolOwner = new Map(); // tool_use id -> agent id, to nest helpers under the agent that started them
+const subByTool = new Map(); // tool_use id -> helper id, to mark helpers done when their lead gets the result
+const files = new Map();     // transcript path -> { agentId, engine, offset, rest }
+const agentFile = new Map(); // agent id -> transcript path, to rebuild a session's full history on demand
+
+const now = () => Date.now();
+const clip = (s, n = 4000) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n) + '…' : s; };
+const oneLine = (s, n = 160) => clip(String(s ?? '').replace(/\s+/g, ' ').trim(), n);
+
+const blankAgent = id => ({ id, engine: 'claude', kind: 'session', parentId: null, sid: null, title: '', cwd: '', model: '',
+  status: 'idle', activity: '', activityDesc: false, lastTs: 0, tools: 0, ctx: 0, out: 0,
+  agentType: '', toolUseId: null, origin: '', lastText: '', lastError: '', background: {}, events: [], _msgId: null, _msgOut: 0 });
+function ensureAgent(id, init = {}) {
+  let a = agents.get(id);
+  if (!a) { a = blankAgent(id); agents.set(id, a); }
+  Object.assign(a, init);
+  touch(a);
+  return a;
+}
+const summary = a => { const o = {}; for (const k in a) if (k !== 'events' && k[0] !== '_') o[k] = a[k]; return o; };
+
+// ---------- live push (SSE, batched every 40 ms) ----------
+const clients = new Set();
+const dirty = new Set();
+const pendEv = new Map();
+let timer = null;
+const kick = () => { timer ||= setTimeout(flush, 40); };
+function touch(a) { if (a._quiet) return; dirty.add(a.id); kick(); }
+function pushEv(a, e) {
+  if (a._quiet) { a.events.push(e); return; }
+  if (e.k === 'text') a.lastText = oneLine(e.s, 240);
+  if (e.k === 'err') a.lastError = oneLine(e.s, 240);
+  a.events.push(e);
+  if (a.events.length > MAX_EVENTS) a.events.splice(0, a.events.length - MAX_EVENTS);
+  if (clients.size && e.k !== 'think') { if (!pendEv.has(a.id)) pendEv.set(a.id, []); pendEv.get(a.id).push(e); }
+  touch(a);
+}
+function flush() {
+  timer = null;
+  if (!clients.size) { dirty.clear(); pendEv.clear(); return; }
+  const batch = [];
+  for (const id of dirty) { const a = agents.get(id); if (a) batch.push({ op: 'agent', a: summary(a) }); }
+  for (const [id, evs] of pendEv) batch.push({ op: 'ev', id, evs });
+  dirty.clear(); pendEv.clear();
+  if (!batch.length) return;
+  const msg = `data: ${JSON.stringify(batch)}\n\n`;
+  for (const c of clients) c.write(msg);
+}
+function snapshot() {
+  const list = [...agents.values()];
+  return { op: 'snap', agents: list.map(summary), events: Object.fromEntries(list.map(a => [a.id, a.events.slice(-SNAP_EVENTS).filter(e => e.k !== 'think')])) };
+}
+
+// ---------- transcript parsing ----------
+function toolSummary(name, i) {
+  if (!i || typeof i !== 'object') return oneLine(i);
+  if (name === 'Agent' || name === 'Task') return oneLine(`${i.subagent_type || 'agent'}: ${i.description || i.prompt || ''}`);
+  const v = i.command ?? i.cmd ?? i.file_path ?? i.notebook_path ?? i.pattern ?? i.url ?? i.query ?? i.description ?? i.prompt ?? i.skill ?? i.path;
+  return oneLine(Array.isArray(v) ? v.join(' ') : v ?? JSON.stringify(i));
+}
+// Shell calls carry a plain-language description written by the agent: show that, keep the command as detail.
+function toolLine(name, input) {
+  const desc = /^(Bash|PowerShell|Monitor)$/.test(name) && input?.description;
+  return desc ? { s: oneLine(desc), desc: 1, d: clip(input.command, 2000) } : { s: toolSummary(name, input) };
+}
+const blockText = c => typeof c === 'string' ? c : Array.isArray(c) ? c.map(b => b.text ?? (b.type === 'image' ? '[image]' : '')).join('\n') : '';
+const isNoise = s => /^\s*<(system-reminder|local-command|command-name|command-message|command-args)/.test(s) || /^Caveat: /.test(s);
+
+// Background commands and watchers (run_in_background, Monitor) report back with a <task-notification>.
+const tagOf = (s, tag) => (new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(s) || [])[1];
+const STOPPERS = /^(TaskStop|KillShell|KillBash)$/;
+function bgNotice(a, s, ts) {
+  const id = tagOf(s, 'tool-use-id'), task = tagOf(s, 'task-id'), status = tagOf(s, 'status'), ev = tagOf(s, 'event');
+  if (!id || (!status && !ev)) return;
+  // The same notice is written several times (queued, then delivered): keep the first.
+  const key = `${task}|${status || ''}|${ev || ''}`;
+  a._bgSeen ||= new Set();
+  if (a._bgSeen.has(key)) return;
+  a._bgSeen.add(key);
+  if (status) {
+    pushEv(a, { t: ts, k: 'bgend', id, task, status, s: oneLine(tagOf(s, 'summary') || status, 300), ...(ev ? { ev: oneLine(ev, 300) } : {}) });
+    if (a.background[id]) { delete a.background[id]; touch(a); }
+  } else pushEv(a, { t: ts, k: 'bgev', id, task, s: oneLine(ev, 300) });
+}
+
+function setStatus(a, status, activity) {
+  // A helper that finished never resumes: later lines of its transcript cannot make it "working" again.
+  if (a.kind === 'subagent' && (status === 'idle' || a._finished)) status = 'done';
+  a.status = status;
+  if (activity !== undefined) a.activity = activity;
+  touch(a);
+}
+
+function parseClaude(a, d) {
+  const t = d.timestamp ? Date.parse(d.timestamp) : 0;
+  if (t > a.lastTs) a.lastTs = t;
+  if (!a.cwd && d.cwd) a.cwd = d.cwd;
+  if (!a.sid && d.sessionId) a.sid = d.sessionId;
+  if (!a.origin && d.entrypoint) a.origin = d.entrypoint;
+  const ts = t || now();
+  switch (d.type) {
+    case 'ai-title': case 'custom-title': a.title = d.aiTitle || d.customTitle || a.title; touch(a); break;
+    case 'summary': if (!a.title) { a.title = d.summary; touch(a); } break;
+    case 'call-started': { const l = toolLine(d.name, d.input); setStatus(a, 'working', `${d.name}: ${l.s}`); a.activityDesc = !!l.desc; break; }
+    case 'queue-operation':
+      if (d.operation === 'enqueue' && typeof d.content === 'string' && d.content.includes('<task-notification>')) bgNotice(a, d.content, ts);
+      break;
+    case 'attachment':
+      if (d.attachment?.type === 'hook_stopped_continuation') { pushEv(a, { t: ts, k: 'sys', s: `Stopped by a hook: ${d.attachment.message || ''}` }); setStatus(a, 'idle', ''); }
+      break;
+    case 'system':
+      if (d.subtype === 'turn_duration') setStatus(a, 'idle', '');
+      else if (d.subtype === 'compact_boundary') pushEv(a, { t: ts, k: 'sys', s: 'Context compacted' });
+      else if (d.subtype === 'api_error') pushEv(a, { t: ts, k: 'err', s: oneLine(d.content || d.error?.message || 'API error', 400) });
+      break;
+    case 'user': {
+      if (d.isMeta) break;
+      const c = d.message?.content;
+      const blocks = typeof c === 'string' ? [{ type: 'text', text: c }] : Array.isArray(c) ? c : [];
+      for (const b of blocks) {
+        if (b.type === 'tool_result') {
+          const text = blockText(b.content), r = d.toolUseResult;
+          const task = (r && typeof r === 'object' && (r.backgroundTaskId || r.taskId)) || (/running in background with ID: (\w+)|\(task (\w+)/.exec(text) || []).slice(1).find(Boolean);
+          pushEv(a, { t: ts, k: 'tres', id: b.tool_use_id, ok: !b.is_error, s: clip(text, 1500), ...(task ? { task } : {}) });
+          const bg = a.background[b.tool_use_id];
+          if (bg && (b.is_error || !task)) delete a.background[b.tool_use_id]; else if (bg) bg.task = task;
+          // A background command the agent stopped is over, whether or not a notice follows.
+          const stopped = a._stops?.get(b.tool_use_id);
+          if (stopped && !b.is_error) for (const [k, v] of Object.entries(a.background)) if (v.task === stopped) delete a.background[k];
+          const sub = !a._quiet && agents.get(subByTool.get(b.tool_use_id));
+          if (sub && sub.status !== 'done') setStatus(sub, 'done', '');
+          setStatus(a, 'working', 'thinking');
+        } else if (b.type === 'text' && b.text && !isNoise(b.text)) {
+          if (b.text.includes('<task-notification>')) bgNotice(a, b.text, ts);
+          if (b.text.startsWith('[Request interrupted')) { pushEv(a, { t: ts, k: 'sys', s: 'Interrupted' }); setStatus(a, 'idle', ''); continue; }
+          pushEv(a, { t: ts, k: 'user', s: clip(b.text) });
+          if (!a.title) a.title = oneLine(b.text, 80);
+          setStatus(a, 'working', 'thinking');
+        }
+      }
+      break;
+    }
+    case 'assistant': {
+      const m = d.message || {};
+      if (m.model && m.model !== '<synthetic>') a.model = m.model;
+      const u = m.usage;
+      if (u) {
+        a.ctx = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+        if (m.id !== a._msgId) { a._msgId = m.id; a._msgOut = 0; }
+        a.out += Math.max(0, (u.output_tokens || 0) - a._msgOut); a._msgOut = Math.max(a._msgOut, u.output_tokens || 0);
+      }
+      let tool = false;
+      for (const b of m.content || []) {
+        if (b.type === 'text' && b.text?.trim()) pushEv(a, { t: ts, k: 'text', s: clip(b.text, 8000) });
+        else if (b.type === 'thinking' && b.thinking?.trim()) pushEv(a, { t: ts, k: 'think', s: clip(b.thinking, 2000) });
+        else if (b.type === 'tool_use') {
+          tool = true; a.tools++;
+          const sub = !a._quiet && agents.get(subByTool.get(b.id));
+          if (!a._quiet) toolOwner.set(b.id, a.id);
+          if (sub && sub.id !== a.id && sub.parentId !== a.id) { sub.parentId = a.id; touch(sub); }
+          const l = toolLine(b.name, b.input), i = b.input || {};
+          const bg = (i.run_in_background || b.name === 'Monitor') && b.name !== 'Agent' && b.name !== 'Task';
+          const target = STOPPERS.test(b.name) || /^(TaskOutput|BashOutput)$/.test(b.name) ? i.task_id || i.shell_id || i.bash_id : undefined;
+          pushEv(a, { t: ts, k: 'tool', id: b.id, n: b.name, ...l, ...(bg ? { bg: 1 } : {}), ...(target ? { target } : {}) });
+          if (bg) a.background[b.id] = { id: b.id, n: b.name, s: l.s, d: l.d || '', t: ts };
+          if (target && STOPPERS.test(b.name)) (a._stops ||= new Map()).set(b.id, target);
+          if (b.name === 'SubagentHandback' && a.kind === 'subagent') a._finished = true;
+          const asks = b.name === 'AskUserQuestion' || b.name === 'ExitPlanMode';
+          setStatus(a, asks ? 'waiting' : 'working', `${b.name}: ${l.s}`);
+          a.activityDesc = !!l.desc;
+        }
+      }
+      // Any final stop reason ends the turn (refusals, max tokens...), not only end_turn.
+      if (!tool && m.stop_reason && m.stop_reason !== 'tool_use') setStatus(a, 'idle', '');
+      else if (!tool && !m.stop_reason) setStatus(a, 'working', 'writing');
+      break;
+    }
+  }
+}
+
+function parseCodex(a, d) {
+  const t = d.timestamp ? Date.parse(d.timestamp) : 0;
+  if (t > a.lastTs) a.lastTs = t;
+  const ts = t || now();
+  const p = d.payload || {};
+  if (d.type === 'session_meta') { a.cwd = p.cwd || a.cwd; a.sid = p.id || a.sid; touch(a); }
+  else if (d.type === 'turn_context') { a.model = p.model || a.model; touch(a); }
+  else if (d.type === 'event_msg') {
+    if (p.type === 'user_message') {
+      const s = String(p.message || '').replace(/^# Context from my IDE setup:[\s\S]*?## My request for Codex:\s*/, '');
+      pushEv(a, { t: ts, k: 'user', s: clip(s) });
+      if (!a.title) a.title = oneLine(s, 80);
+      setStatus(a, 'working', 'thinking');
+    } else if (p.type === 'agent_message') pushEv(a, { t: ts, k: 'text', s: clip(p.message, 8000) });
+    else if (p.type === 'agent_reasoning') pushEv(a, { t: ts, k: 'think', s: clip(p.text, 2000) });
+    else if (p.type === 'token_count' && p.info) {
+      a.ctx = p.info.last_token_usage?.input_tokens || a.ctx;
+      a.out = p.info.total_token_usage?.output_tokens || a.out; touch(a);
+    } else if (p.type === 'task_complete') setStatus(a, 'idle', '');
+    else if (p.type === 'turn_aborted') { pushEv(a, { t: ts, k: 'sys', s: 'Interrupted' }); setStatus(a, 'idle', ''); }
+    else if (p.type === 'error') pushEv(a, { t: ts, k: 'err', s: oneLine(p.message, 400) });
+  } else if (d.type === 'response_item') {
+    if (/(function|custom_tool|local_shell)_call$/.test(p.type)) {
+      let args = p.arguments ?? p.input ?? p.action;
+      try { if (typeof args === 'string') args = JSON.parse(args); } catch {}
+      const name = p.name || 'shell';
+      a.tools++;
+      pushEv(a, { t: ts, k: 'tool', id: p.call_id || p.id, n: name, s: toolSummary(name, args) });
+      setStatus(a, 'working', `${name}: ${toolSummary(name, args)}`);
+    } else if (/_call_output$/.test(p.type)) {
+      const out = typeof p.output === 'string' ? p.output : JSON.stringify(p.output);
+      let ok = true; try { ok = (JSON.parse(out).metadata?.exit_code ?? 0) === 0; } catch {}
+      pushEv(a, { t: ts, k: 'tres', id: p.call_id, ok, s: clip(out, 1500) });
+    }
+  }
+}
+
+// ---------- transcript discovery and tailing ----------
+const idFor = (engine, sid) => (engine === 'claude' ? 'c:' : 'x:') + sid;
+
+function classify(file) {
+  if (file.startsWith(CLAUDE_ROOT + path.sep)) {
+    const rel = path.relative(CLAUDE_ROOT, file).split(path.sep);
+    if (rel.length === 2 && rel[1].endsWith('.jsonl')) {
+      const id = idFor('claude', rel[1].slice(0, -6));
+      ensureAgent(id, { engine: 'claude', sid: rel[1].slice(0, -6) });
+      return { agentId: id, engine: 'claude' };
+    }
+    if (rel.length === 4 && rel[2] === 'subagents' && /^agent-.+\.jsonl$/.test(rel[3])) {
+      const sessionId = idFor('claude', rel[1]);
+      ensureAgent(sessionId, { engine: 'claude', sid: rel[1] });
+      const id = `${sessionId}/${rel[3].slice(6, -6)}`;
+      ensureAgent(id, { engine: 'claude', kind: 'subagent', parentId: agents.get(id)?.parentId || sessionId, status: 'working' });
+      readMeta(file.slice(0, -6) + '.meta.json');
+      return { agentId: id, engine: 'claude' };
+    }
+  } else if (file.startsWith(CODEX_ROOT + path.sep) && /rollout-.+\.jsonl$/.test(file)) {
+    const sid = path.basename(file, '.jsonl').slice(-36);
+    const id = idFor('codex', sid);
+    ensureAgent(id, { engine: 'codex', sid });
+    return { agentId: id, engine: 'codex' };
+  }
+  return null;
+}
+
+function readMeta(metaFile) {
+  let m; try { m = JSON.parse(fs.readFileSync(metaFile, 'utf8')); } catch { return; }
+  const rel = path.relative(CLAUDE_ROOT, metaFile).split(path.sep);
+  const id = `${idFor('claude', rel[1])}/${rel[3].slice(6, -10)}`;
+  const a = agents.get(id); if (!a) return;
+  a.agentType = m.agentType || a.agentType;
+  if (m.description) a.title = m.description;
+  if (m.model) a.model = m.model;
+  if (m.toolUseId) { subByTool.set(m.toolUseId, id); a.toolUseId = m.toolUseId; a.parentId = toolOwner.get(m.toolUseId) || a.parentId; }
+  if (m.finished) { a._finished = true; setStatus(a, 'done', ''); }
+  touch(a);
+}
+
+function readNew(file, initial) {
+  let info = files.get(file);
+  if (!info) { const c = classify(file); if (!c) return; info = { ...c, offset: 0, rest: Buffer.alloc(0) }; files.set(file, info); agentFile.set(c.agentId, file); }
+  let size; try { size = fs.statSync(file).size; } catch { return; }
+  if (size < info.offset) { info.offset = 0; info.rest = Buffer.alloc(0); }
+  if (size === info.offset) return;
+  let start = info.offset, skipFirst = false;
+  const a = agents.get(info.agentId); if (!a) return;
+  if (initial && size - start > TAIL_BYTES) { start = size - TAIL_BYTES; skipFirst = true; scanHead(file, a, info.engine); }
+  const buf = Buffer.alloc(size - start);
+  const fd = fs.openSync(file, 'r');
+  try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
+  info.offset = size;
+  const all = Buffer.concat([info.rest, buf]);
+  const cut = all.lastIndexOf(10);
+  info.rest = all.subarray(cut + 1);
+  if (cut < 0) return;
+  const lines = all.subarray(0, cut).toString('utf8').split('\n');
+  if (skipFirst) lines.shift();
+  const parse = info.engine === 'claude' ? parseClaude : parseCodex;
+  for (const l of lines) { if (!l) continue; let d; try { d = JSON.parse(l); } catch { continue; } parse(a, d); }
+}
+
+// When only the tail of a long transcript is read, pick up its title from the head.
+function scanHead(file, a, engine) {
+  const buf = Buffer.alloc(64 * 1024);
+  const fd = fs.openSync(file, 'r');
+  let n; try { n = fs.readSync(fd, buf, 0, buf.length, 0); } finally { fs.closeSync(fd); }
+  for (const l of buf.subarray(0, n).toString('utf8').split('\n').slice(0, -1)) {
+    let d; try { d = JSON.parse(l); } catch { continue; }
+    if (engine === 'claude' && (d.type === 'ai-title' || d.type === 'summary' || (d.type === 'user' && !d.isMeta && typeof d.message?.content === 'string' && !isNoise(d.message.content)))) {
+      a.title = d.aiTitle || d.summary || a.title || oneLine(d.message.content, 80);
+      if (d.type === 'ai-title') return;
+    }
+    if (engine === 'codex' && d.type === 'session_meta') { a.cwd = d.payload?.cwd; a.sid = d.payload?.id; }
+  }
+}
+
+function walk(dir, depth, out) {
+  let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const e of ents) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory() && depth > 0 && e.name !== 'tool-results' && e.name !== 'memory') walk(p, depth - 1, out);
+    else if (e.isFile() && e.name.endsWith('.jsonl')) { try { const m = fs.statSync(p).mtimeMs; if (m > now() - LOOKBACK_MS) out.push(p); } catch {} }
+  }
+}
+
+function watchRoot(root, depth) {
+  if (!fs.existsSync(root)) return;
+  const found = [];
+  walk(root, depth, found);
+  // Main transcripts first so helpers can find the tool call that started them.
+  found.sort((x, y) => x.includes(`${path.sep}subagents${path.sep}`) - y.includes(`${path.sep}subagents${path.sep}`));
+  for (const f of found) readNew(f, true);
+  const pending = new Set();
+  let t = null;
+  try {
+    fs.watch(root, { recursive: true }, (_, rel) => {
+      if (!rel) return;
+      pending.add(path.join(root, rel));
+      t ||= setTimeout(() => {
+        t = null;
+        const list = [...pending]; pending.clear();
+        list.sort((x, y) => x.includes('subagents') - y.includes('subagents'));
+        for (const f of list) {
+          if (f.endsWith('.jsonl')) readNew(f, !files.has(f));
+          else if (f.endsWith('.meta.json')) readMeta(f);
+        }
+      }, 25);
+    });
+  } catch (e) { console.error(`Cannot watch ${root}: ${e.message}`); }
+}
+
+// ---------- history: a session's full transcript, rebuilt on demand ----------
+const HISTORY_MAX = 40 * 1024 * 1024;
+function fullEvents(id) {
+  const file = agentFile.get(id), info = file && files.get(file);
+  if (!info) return agents.get(id)?.events || [];
+  let buf;
+  try {
+    const size = fs.statSync(file).size, start = Math.max(0, size - HISTORY_MAX), fd = fs.openSync(file, 'r');
+    buf = Buffer.alloc(size - start);
+    try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
+  } catch { return agents.get(id)?.events || []; }
+  const tmp = { ...blankAgent(id), kind: agents.get(id)?.kind || 'session', _quiet: true };
+  const parse = info.engine === 'claude' ? parseClaude : parseCodex;
+  for (const l of buf.toString('utf8').split('\n')) { if (!l) continue; let d; try { d = JSON.parse(l); } catch { continue; } parse(tmp, d); }
+  // Slimmer than live events: history can span thousands of steps.
+  return tmp.events.filter(e => e.k !== 'think').map(e => ({ ...e, s: clip(e.s, e.k === 'text' || e.k === 'user' ? 3000 : e.k === 'tres' ? 400 : 600), ...(e.d ? { d: clip(e.d, 600) } : {}) }));
+}
+function history(id) {
+  const list = [...agents.values()].filter(a => a.id === id || a.id.startsWith(`${id}/`));
+  return { agents: list.map(({ id, title, kind, parentId, agentType, toolUseId, model }) => ({ id, title, kind, parentId, agentType, toolUseId, model })),
+    events: Object.fromEntries(list.map(a => [a.id, fullEvents(a.id)])) };
+}
+
+// ---------- patterns: work your agents keep redoing, from weeks of history (see patterns.js) ----------
+let patterns = null, patternsJob = null, patternFiles = new Map();
+function getPatterns(fresh) {
+  if (patterns && !fresh && now() - patterns.at < 5 * 60e3) return Promise.resolve(patterns);
+  return patternsJob ||= new Promise((resolve, reject) => {
+    const w = new Worker(path.join(__dirname, 'patterns.js'), { workerData: { root: CLAUDE_ROOT, days: PATTERN_DAYS } });
+    w.once('message', r => { patternFiles = new Map(Object.entries(r.files)); delete r.files; resolve(patterns = r); });
+    w.once('error', reject);
+    w.once('exit', code => code && reject(new Error(`the scan stopped (code ${code})`)));
+  }).finally(() => { patternsJob = null; });
+}
+// Patterns point at sessions older than the live window: opening one reads its transcript and its helpers into the view.
+function loadSession(id) {
+  if (agentFile.has(id)) return true;
+  const file = patternFiles.get(id);
+  if (!file || !fs.existsSync(file)) return false;
+  readNew(file, true);
+  const sub = path.join(file.slice(0, -6), 'subagents');
+  try { for (const f of fs.readdirSync(sub)) if (f.endsWith('.jsonl')) readNew(path.join(sub, f), true); } catch {}
+  return agentFile.has(id);
+}
+
+// ---------- HTTP (read-only) ----------
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+// The page runs only its own script, and no other site may frame it.
+const HEADERS = {
+  'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
+};
+const send = (res, code, obj) => { res.writeHead(code, { ...HEADERS, 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); };
+
+function route(req, res) {
+  const url = new URL(req.url, 'http://localhost'), p = url.pathname;
+  // DNS-rebinding guard: transcripts are private, so only answer to localhost names.
+  if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(req.headers.host || '')) return send(res, 403, { error: 'Forbidden host.' });
+  // Other pages open in your browser (even on another localhost port) may not make Patchbay read or scan anything.
+  const site = req.headers['sec-fetch-site'];
+  if (site && site !== 'same-origin' && site !== 'none') return send(res, 403, { error: 'Requests from other sites are refused.' });
+  if (req.method !== 'GET') return send(res, 405, { error: 'Patchbay only shows what your agents do. It changes nothing.' });
+  if (p === '/events') {
+    res.writeHead(200, { ...HEADERS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+    res.write(`data: ${JSON.stringify([snapshot()])}\n\n`);
+    clients.add(res);
+    const ping = setInterval(() => res.write(': ping\n\n'), 20000);
+    req.on('close', () => { clients.delete(res); clearInterval(ping); });
+    return;
+  }
+  if (p === '/api/patterns') {
+    getPatterns(url.searchParams.has('fresh')).then(r => send(res, 200, r), e => send(res, 500, { error: `Could not read your history: ${e.message}` }));
+    return;
+  }
+  const o = p.match(/^\/api\/session\/(.+)$/);
+  if (o) { const id = decodeURIComponent(o[1]); return loadSession(id) ? send(res, 200, summary(agents.get(id))) : send(res, 404, { error: 'This session is no longer on this computer.' }); }
+  const h = p.match(/^\/api\/history\/(.+)$/);
+  if (h) { const id = decodeURIComponent(h[1]); return agents.has(id) ? send(res, 200, history(id)) : send(res, 404, { error: 'Session not found.' }); }
+  const m = p.match(/^\/api\/agents\/(.+)\/events$/);
+  if (m) { const a = agents.get(decodeURIComponent(m[1])); return a ? send(res, 200, a.events.filter(e => e.k !== 'think')) : send(res, 404, { error: 'Agent not found.' }); }
+  const f = path.join(PUBLIC, p === '/' ? 'index.html' : path.normalize(p).replace(/^([/\\])+/, ''));
+  if (!f.startsWith(PUBLIC + path.sep)) return send(res, 404, { error: 'Not found.' });
+  fs.readFile(f, (err, data) => {
+    if (err) return send(res, 404, { error: 'Not found.' });
+    res.writeHead(200, { ...HEADERS, 'content-type': MIME[path.extname(f)] || 'application/octet-stream', 'cache-control': 'no-cache' });
+    res.end(data);
+  });
+}
+
+function start() {
+  watchRoot(CLAUDE_ROOT, 3);
+  watchRoot(CODEX_ROOT, 4);
+  http.createServer((req, res) => { try { route(req, res); } catch (e) { console.error(e); if (!res.headersSent) send(res, 500, { error: e.message }); } })
+    .on('error', e => {
+      console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use. Is Patchbay already running? Pick another port: PORT=4318 npm start` : e.message);
+      process.exit(1);
+    })
+    .listen(PORT, '127.0.0.1', () => console.log(`Patchbay on http://localhost:${PORT}  (${agents.size} agents from the last ${LOOKBACK_MS / 3600e3} h)`));
+}
+
+if (require.main === module) start();
+module.exports = { parseClaude, parseCodex, ensureAgent, agents, toolSummary, toolOwner, blankAgent };

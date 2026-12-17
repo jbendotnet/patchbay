@@ -1,0 +1,5 @@
+node_modules/
+.DS_Store
+*.log
+# Left over from an earlier version: holds local runs, prompts and a token. Never commit it.
+data/

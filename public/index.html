@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Patchbay</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%23F5B841'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top" id="top"></header>
+
+<main id="main">
+  <aside class="side" aria-label="Sessions">
+    <div class="side-top"><input id="search" type="search" placeholder="Find a session" autocomplete="off"></div>
+    <div class="side-list" id="sideList"></div>
+  </aside>
+
+  <section class="stage" id="stage">
+    <div class="home" id="home"></div>
+    <div class="patterns" id="patterns" hidden></div>
+    <div class="canvas" id="canvas" hidden>
+      <div class="world" id="world"><svg class="edges" id="edges"></svg><div id="labels"></div><div id="nodes"></div></div>
+      <div class="zoom">
+        <button data-act="zoom-out" aria-label="Zoom out" title="Zoom out (−)">−</button>
+        <span id="zoomPct">100%</span>
+        <button data-act="zoom-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+        <button data-act="fit" title="Fit to screen (F)">Fit</button>
+      </div>
+      <div class="dock">
+        <div class="player" id="player" hidden>
+          <button id="rpPlay" data-act="rp-play" aria-label="Play or pause"></button>
+          <div class="scrub"><div class="marks" id="marks"></div><input type="range" id="rpScrub" min="0" max="1000" value="0" aria-label="Position in the run"></div>
+          <span id="rpTime">0:00 / 0:00</span>
+          <select id="rpSpeed" aria-label="Replay speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option><option value="16">16×</option><option value="32">32×</option><option value="64">64×</option></select>
+        </div>
+        <div class="runs" id="runs" aria-label="Runs of this session"></div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="panel" id="panel" hidden aria-label="Agent details"></aside>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

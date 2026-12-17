@@ -1,0 +1,25 @@
+{
+  "name": "patchbay",
+  "version": "0.1.0",
+  "description": "A live picture of your Claude Code and Codex agents: who is working, what each is doing, how they relate, and a replay of every run.",
+  "author": "Ahmed Ktata <ahmedktata@icloud.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ktataa/patchbay.git"
+  },
+  "homepage": "https://github.com/ktataa/patchbay#readme",
+  "bugs": "https://github.com/ktataa/patchbay/issues",
+  "main": "server.js",
+  "bin": {
+    "patchbay": "server.js"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "private": true
+}
