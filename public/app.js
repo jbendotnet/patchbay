@@ -129,6 +129,7 @@ function nowText(a) {
 function sentence(a) {
   const st = display(a);
   if (a.engine === 'opencode' && (st === 'waiting' || st === 'stalled')) return a.activity;
+  if (st === 'error') return a.lastError || 'Execution failed';
   // A prompt in its terminal (a permission request, for one): the transcript shows the step it wants to take.
   if (st === 'waiting' && a.status !== 'waiting') return a.status === 'working' && /^(?!(Agent|Task): )[^:\s]+: /.test(a.activity || '') ? `Waiting for your OK in its terminal. Next step: ${nowText(a)}` : 'Waiting for you in its terminal';
   const busy = st === 'idle' || st === 'done' || /^(Agent|Task): /.test(a.activity || '') ? busyHelpers(a) : 0;
@@ -254,6 +255,21 @@ function connect() {
 }
 const inTree = id => { let x = S.agents.get(id); for (let i = 0; x && i < 8; i++) { if (x.id === S.sel) return true; x = S.agents.get(x.parentId); } return false; };
 function apply(op) {
+  if (op.op === 'remove') {
+    const affected = S.sel === op.id || inTree(op.id) || S.hist?.agents.has(op.id) || (S.hist?.loading && S.sel?.startsWith('o:'));
+    S.agents.delete(op.id);
+    S.events.delete(op.id);
+    S.full.delete(op.id);
+    S.pat = null;
+    for (const el of [$('#patterns'), $('#home'), $('#panel'), $('#runs')]) el.innerHTML = el._html = '';
+    for (const el of nodeEls.values()) el.remove();
+    nodeEls.clear();
+    S.last = S.graphKey = null;
+    if (affected) open(S.sel === op.id ? null : S.sel);
+    if (S.view === 'patterns') loadPatterns(false);
+    invalidate(...ALL);
+    return;
+  }
   if ((op.op === 'snap' || op.op === 'provider') && S.openCode !== op.openCode) {
     S.openCode = op.openCode;
     S.pat = null;
@@ -263,8 +279,8 @@ function apply(op) {
     S.agents = new Map(op.agents.map(a => [a.id, a]));
     S.events = new Map(Object.entries(op.events));
     S.full.clear();
-    if (S.sel && !S.agents.has(S.sel)) S.sel = null;
-    if (S.sel) { loadFull(S.sel); loadHistory(S.sel); }
+    if (S.sel && !S.agents.has(S.sel)) open(null);
+    else if (S.sel) { loadFull(S.sel); loadHistory(S.sel); }
     S.graphKey = null;
     invalidate(...ALL);
   } else if (op.op === 'agent') {
@@ -277,7 +293,7 @@ function apply(op) {
     const previous = S.events.get(op.id) || [];
     const list = op.replace ? [] : previous;
     list.push(...op.evs);
-    if (list.length > 400) list.splice(0, list.length - 400);
+    if (!op.replace && list.length > 400) list.splice(0, list.length - 400);
     S.events.set(op.id, list);
     if (S.sel && inTree(op.id)) {
       soon('canvas', 'panel');
@@ -305,7 +321,7 @@ const loading = new Set();
 async function loadFull(id) {
   if (loading.has(id)) return;
   loading.add(id);
-  try { S.events.set(id, await getJSON(`/api/agents/${encodeURIComponent(id)}/events`)); S.full.add(id); soon('canvas', 'panel'); }
+  try { await readLive(S, id, getJSON); soon('canvas', 'panel'); }
   catch {} finally { loading.delete(id); }
 }
 
@@ -484,7 +500,12 @@ async function loadPatterns(fresh) {
 // Opens the session behind a piece of evidence and replays the run where it happened.
 async function goEvidence(sid, t) {
   if (!S.agents.has(sid)) {
-    try { const a = await getJSON(`/api/session/${encodeURIComponent(sid)}`); S.agents.set(a.id, a); }
+    const pat = S.pat;
+    try {
+      const a = await getJSON(`/api/session/${encodeURIComponent(sid)}`);
+      if (S.pat !== pat && !S.agents.has(sid)) return;
+      S.agents.set(a.id, a);
+    }
     catch (e) { S.pat = { ...S.pat, error: e.message }; return invalidate('patterns'); }
   }
   open(sid, null, t);
@@ -610,7 +631,8 @@ function graph(a) {
     nodes.push(lead);
     edges.push({ from: 'you', to: lead.key, cls: lead.vm.status === 'working' ? 'flow' : 'done' });
     attachTools(nodes, edges, lead, leadEvs, R.t, lead.vm.status === 'working', R.t, 1200 * R.speed);
-    const procsAt = (evs, owner) => attachProcs(nodes, edges, owner, procsOf(evs, R.t, 1500 * R.speed).filter(p => p.t0 >= r.t0 || p.status === 'running'), R.t, 1500 * R.speed, owner.vm.status === 'working');
+    const procsAt = (evs, owner) => attachProcs(nodes, edges, owner, procsOf(evs, R.t, 1500 * R.speed).filter(p =>
+      a.engine === 'opencode' && !p.bg ? p.t0 >= r.t0 && p.t0 < (H.runs[r.i + 1]?.t0 ?? Infinity) : p.t0 >= r.t0 || p.status === 'running'), R.t, 1500 * R.speed, owner.vm.status === 'working');
     const byId = new Map([[a.id, lead]]);
     const team = r.team.map(id => ({ id, info: H.agents.get(id), evs: r.steps.get(id) })).filter(h => h.evs[0].t <= R.t);
     for (let pass = 0; pass < 5; pass++) for (const h of team) {
@@ -668,14 +690,15 @@ function liveVM(x, lead) {
 }
 // An agent as it was at moment t of a replay.
 function replayVM(info, evs, t, first, last, lead) {
-  const st = t < last || (lead && t < S.replay.t1) ? 'working' : 'done';
   const past = evs.filter(e => e.t <= t);
+  const end = info.engine === 'opencode' && past.findLast(e => e.k !== 'tres' && e.k !== 'bgend');
+  const st = t < last || (lead && t < S.replay.t1) ? 'working' : end?.k === 'err' ? 'error' : end?.k === 'sys' ? 'stalled' : 'done';
   const lastStep = [...past].reverse().find(e => e.k === 'tool' || e.k === 'text');
   const answer = [...past].reverse().find(e => e.k === 'text');
   const now = st === 'done' ? (answer ? `${lead ? 'Answered' : 'Done'}: ${cut(plain(answer.s), 180)}` : 'Done')
     : !lastStep ? 'Thinking…' : lastStep.k === 'text' ? `Writing: ${cut(plain(lastStep.s), 120)}` : describe(lastStep.n, lastStep.s, lastStep.desc);
-  return { id: info.id, lead, title: title(info), status: st, role: lead ? 'Lead agent' : 'Helper', sub: `${st === 'working' ? 'working' : 'done'}, ${mmss(Math.min(t, last) - first)} in`,
-    now, items: ticksFrom(past, 3, t, st === 'working'), meta: [plural(past.filter(e => e.k === 'tool').length, 'action') + ' so far', shortModel(info.model)].filter(Boolean) };
+  return { id: info.id, lead, title: title(info), status: st, role: lead ? 'Lead agent' : 'Helper', sub: `${STATUS_WORD[st].toLowerCase()}, ${mmss(Math.min(t, last) - first)} in`,
+    now: st === 'error' || st === 'stalled' ? end.s : now, items: ticksFrom(past, 3, t, st === 'working'), meta: [plural(past.filter(e => e.k === 'tool').length, 'action') + ' so far', shortModel(info.model)].filter(Boolean) };
 }
 function nodeHtml(n) {
   if (n.kind === 'proc') {

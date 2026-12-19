@@ -8,7 +8,7 @@ const os = require('os');
 const { Worker } = require('worker_threads');
 const { execFile } = require('child_process');
 const oc = require('./opencode');
-const { clip, oneLine, toolSummary, toolLine } = require('./format');
+const { clip, oneLine, toolLine } = require('./format');
 let openCode;
 
 const PORT = +process.env.PORT || 4317;
@@ -73,9 +73,18 @@ function flush() {
   const msg = `data: ${JSON.stringify(batch)}\n\n`;
   for (const c of clients) c.write(msg);
 }
+function recent(a, limit) {
+  if (a.events.length <= limit) return a.events;
+  const tail = a.events.slice(-limit);
+  if (a.engine === 'opencode' && !tail.some(e => e.k === 'user')) {
+    const prompt = a.events.findLast(e => e.k === 'user');
+    if (prompt) tail[0] = prompt;
+  }
+  return tail;
+}
 function snapshot() {
   const list = [...agents.values()];
-  return { op: 'snap', openCode: openCode.connected, agents: list.map(summary), events: Object.fromEntries(list.map(a => [a.id, a.events.slice(-SNAP_EVENTS).filter(e => e.k !== 'think')])) };
+  return { op: 'snap', openCode: openCode.connected, agents: list.map(summary), events: Object.fromEntries(list.map(a => [a.id, recent(a, SNAP_EVENTS).filter(e => e.k !== 'think')])) };
 }
 
 // ---------- transcript parsing ----------
@@ -480,6 +489,11 @@ async function history(id, provider = openCode) {
   const list = [...agents.values()].filter(a => a.id === id || a.id.startsWith(`${id}/`));
   const events = {};
   const seen = new Set([id]);
+  const children = new Map();
+  if (id.startsWith('o:')) for (const a of agents.values()) if (a.parentId) {
+    if (!children.has(a.parentId)) children.set(a.parentId, []);
+    children.get(a.parentId).push(a);
+  }
   let warning;
   function skipDeleted(err) {
     if (!oc.sessionMissing(err)) throw err;
@@ -490,11 +504,12 @@ async function history(id, provider = openCode) {
     if (!provider.connected) throw new Error('OpenCode disconnected');
     try { events[a.id] = await provider.history(a.sid); }
     catch (err) {
+      if (oc.sessionMissing(err) && agents.get(a.id) === a) unavailableOpenCode(a.sid, true);
       if (a.id === id) throw err;
       skipDeleted(err);
       continue;
     }
-    for (const child of agents.values()) if (child.parentId === a.id && !seen.has(child.id)) {
+    for (const child of children.get(a.id) || []) if (!seen.has(child.id)) {
       seen.add(child.id);
       list.push(child);
     }
@@ -510,7 +525,7 @@ async function history(id, provider = openCode) {
 }
 
 // ---------- patterns: work your agents keep redoing, from weeks of history (see patterns.js) ----------
-let patterns = null, patternsJob = null, patternSources = new Map();
+let patterns = null, patternsJob = null, patternSources = new Map(), revision = 0;
 function scanPatterns() {
   return new Promise((resolve, reject) => {
     const w = new Worker(path.join(__dirname, 'patterns.js'), { workerData: { root: CLAUDE_ROOT, days: PATTERN_DAYS, openCode: openCode.connected } });
@@ -522,29 +537,46 @@ function scanPatterns() {
 async function getPatterns(fresh, scan = scanPatterns) {
   if (patterns && !fresh && now() - patterns.at < 5 * 60e3) return patterns;
   if (patternsJob) return patternsJob;
-  const job = patternsJob = scan().then(({ sources, ...result }) => {
-    // A scan started before a connection change must not overwrite the new provider's results.
-    if (patternsJob === job) {
-      patternSources = new Map(Object.entries(sources));
-      patterns = result;
+  // Finish the current worker before rescanning with the latest provider state.
+  patternsJob = (async () => {
+    for (;;) {
+      const start = revision;
+      try {
+        const { sources, ...result } = await scan();
+        if (start !== revision) continue;
+        patternSources = new Map(Object.entries(sources));
+        patterns = result;
+        return result;
+      } catch (err) { if (start === revision) throw err; }
     }
-    return result;
-  });
-  try { return await job; }
-  finally { if (patternsJob === job) patternsJob = null; }
+  })();
+  try { return await patternsJob; }
+  finally { patternsJob = null; }
 }
-function connectionChanged(connected) {
-  patterns = patternsJob = null;
-  const msg = `data: ${JSON.stringify([{ op: 'provider', openCode: connected }])}\n\n`;
+function invalidatePatterns(op) {
+  revision++;
+  patterns = null;
+  patternSources.clear();
+  const msg = `data: ${JSON.stringify([op])}\n\n`;
   for (const c of clients) c.write(msg);
 }
+function connectionChanged(connected) {
+  invalidatePatterns({ op: 'provider', openCode: connected });
+}
 // Patterns point at sessions older than the live window: opening one reads its transcript and its helpers into the view.
-async function loadSession(id) {
+async function loadSession(id, provider = openCode) {
   if (agents.has(id)) return true;
   const source = patternSources.get(id);
   if (id.startsWith('o:')) {
-    if (!source || !openCode.connected) return false;
-    for (const s of source) await openCode.refresh(s);
+    if (!source || !provider.connected) return false;
+    for (const s of source) {
+      try { await provider.refresh(s); }
+      catch (err) {
+        if (!oc.sessionMissing(err)) throw err;
+        unavailableOpenCode(s.id, true);
+        if ('o:' + s.id === id) return false;
+      }
+    }
     return agents.has(id);
   }
   if (!source || !fs.existsSync(source)) return false;
@@ -616,19 +648,27 @@ function publishOpenCode(data, initial) {
   if (initial && agents.has(data.id)) return;
   const a = ensureAgent(data.id, data);
   // Snapshots overlap and can repeat after reconnect. Count each observed call once.
-  a._toolIds ||= new Set();
-  for (const e of a.events) if (e.k === 'tool') a._toolIds.add(e.callId || e.id);
-  a.tools = a._toolIds.size;
-  if (a.events.length > MAX_EVENTS) a.events = a.events.slice(-MAX_EVENTS);
+  const ids = new Set(a.events.filter(e => e.k === 'tool').map(e => e.callId || e.id));
+  for (const id of ids) if (!a._toolIds?.has(id)) a.tools++;
+  a._toolIds = ids;
+  a.events = recent(a, MAX_EVENTS);
   if (clients.size) pendEv.set(a.id, a.events);
 }
 
 function unavailableOpenCode(sid, missing) {
+  if (missing) {
+    const id = 'o:' + sid;
+    agents.delete(id);
+    dirty.delete(id);
+    pendEv.delete(id);
+    invalidatePatterns({ op: 'remove', id });
+    return;
+  }
   for (const a of sid ? [agents.get('o:' + sid)] : agents.values()) {
     if (a?.engine !== 'opencode') continue;
     if (!sid && !['working', 'waiting'].includes(a.status) && !Object.keys(a.background).length) continue;
     a.background = {};
-    setStatus(a, 'stalled', missing ? 'Session deleted in OpenCode' : sid ? 'Could not refresh OpenCode; retrying' : 'Lost connection to OpenCode');
+    setStatus(a, 'stalled', sid ? 'Could not refresh OpenCode; retrying' : 'Lost connection to OpenCode');
   }
 }
 
@@ -647,5 +687,5 @@ function start() {
 }
 
 if (require.main === module) start();
-module.exports = { parseClaude, parseCodex, ensureAgent, agents, toolSummary, toolOwner, blankAgent, readRegistry, pickFolder, hostOf, PICK_TAB,
-  publishOpenCode, unavailableOpenCode, history, getPatterns, connectionChanged };
+module.exports = { parseClaude, parseCodex, ensureAgent, agents, toolOwner, blankAgent, readRegistry, pickFolder, hostOf, PICK_TAB,
+  publishOpenCode, unavailableOpenCode, history, loadSession, getPatterns, connectionChanged };

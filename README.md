@@ -115,7 +115,7 @@ The server sends changes to the page over Server-Sent Events. Opening a session 
 ## Development
 
 ```bash
-npm test     # parser and Patterns self-checks
+npm test     # transcript, live update, replay and Patterns self-checks
 ```
 
 | File | Role |
@@ -127,7 +127,7 @@ npm test     # parser and Patterns self-checks
 | `patterns.js` | Reads weeks of history and finds what repeats (runs in a worker thread). |
 | `public/app.js` | The page: sidebar, graph, replay, panel, Patterns. |
 | `public/style.css`, `public/index.html` | Look and layout. |
-| `test.js` | Self-checks on made-up transcripts. |
+| `test.js` | Checks transcript parsing, provider discovery, live refreshes, replay and Patterns with local fixtures. |
 
 There is no framework and no build: edit a file and reload the page (restart `npm start` after changing the server).
 

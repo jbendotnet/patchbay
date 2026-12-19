@@ -114,7 +114,8 @@ function buildAgent(s, evs = [], active = false, waiting = '', jobs = []) {
   }
   return { id: 'o:' + s.id, sid: s.id, engine: 'opencode', kind: parentId ? 'subagent' : 'session', parentId,
     agentType: s.agent, title: s.title, cwd: s.location.directory, model: s.model?.id, out: s.tokens?.output,
-    status: waiting ? 'waiting' : active ? 'working' : 'idle', activity: waiting || (tool ? `${tool.n}: ${tool.s}` : 'thinking'),
+    status: waiting ? 'waiting' : active ? 'working' : 'idle', lastError: '',
+    activity: waiting || (tool ? `${tool.n}: ${tool.s}` : 'thinking'),
     lastTs: Math.max(s.time.updated, last?.t || 0), lastText: oneLine(evs.findLast(e => e.k === 'text')?.s, 240),
     activityDesc: !!tool.desc, background, events: evs };
 }
@@ -133,6 +134,15 @@ async function readAgent(s, active, jobs, request = get) {
   }
   const tokens = page.findLast(m => m.tokens)?.tokens;
   const a = buildAgent(s, evs, active, waiting, jobs);
+  const idle = page.findLast(m => m.type === 'idle' || m.type === 'user');
+  if (!active && !waiting && idle?.outcome === 'failed') {
+    a.status = 'error';
+    a.lastError = oneLine(idle.error?.message || 'Execution failed', 240);
+  }
+  if (!active && !waiting && idle?.outcome === 'interrupted') {
+    a.status = 'stalled';
+    a.activity = 'Interrupted';
+  }
   if (tokens) a.ctx = tokens.input + (tokens.cache?.read || 0) + (tokens.cache?.write || 0);
   return a;
 }
@@ -156,17 +166,40 @@ function eventSession({ type, data }, jobs) {
 const sessionMissing = err => /^HTTP 404\b/.test(err.stderr || '') && err.stdout?.includes('SessionNotFoundError');
 
 // A missed idle event otherwise leaves an agent working forever. Retry even if no further events arrive.
-async function refreshPending(pending, refresh, unavailable, now = Date.now()) {
-  for (const [sid, due] of [...pending]) {
-    if (due > now) continue;
+async function refreshPending(pending, refresh, unavailable, now = Date.now(), running = new Set(), initial = []) {
+  async function read(sid) {
+    running.add(sid);
     pending.delete(sid);
     try { await refresh(sid); }
     catch (err) {
       const missing = sessionMissing(err);
       unavailable(sid, missing);
       if (!missing && !pending.has(sid)) pending.set(sid, now + 5000);
-    }
+    } finally { running.delete(sid); }
   }
+  const tasks = [];
+  for (const [sid, due] of pending) {
+    if (running.size >= 3) break;
+    if (due <= now && !running.has(sid)) tasks.push(read(sid));
+  }
+  // Fill unused slots with startup reads after scheduling live updates.
+  for (const sid of initial) {
+    if (running.size >= 3) break;
+    tasks.push(read(sid));
+  }
+  await Promise.all(tasks);
+}
+
+// Clearing the map on disconnect or removing a deleted session invalidates its outstanding read.
+function refreshOnce(reads, sid, read, publish) {
+  if (reads.has(sid)) return reads.get(sid);
+  const task = read().then(a => {
+    if (reads.get(sid) === task) publish(a);
+  }, err => {
+    if (reads.get(sid) === task) throw err;
+  }).finally(() => { if (reads.get(sid) === task) reads.delete(sid); });
+  reads.set(sid, task);
+  return task;
 }
 
 // Events invalidate a session. Replace its recent messages atomically: tool states change in place,
@@ -174,33 +207,26 @@ async function refreshPending(pending, refresh, unavailable, now = Date.now()) {
 function watch(lookback, publish, unavailable, connectionChanged) {
   const jobs = new Map();
   const jobsFor = sid => [...jobs.values()].filter(j => j.sessionID === sid);
-  let connected = false;
+  let connection;
   const session = async sid => (await get('session/' + encodeURIComponent(sid))).data;
-  async function refresh(s, active) {
-    const a = await readAgent(s, active, jobsFor(s.id));
-    if (connected) publish(a);
-  }
   async function connect() {
     if (!await available()) return;
     const child = spawn('opencode', ['api', 'get', '/api/event'], { env, stdio: ['ignore', 'pipe', 'ignore'] });
     const pending = new Map(), initial = new Map();
     let active = {};
-    let busy = false, timer;
-    async function drain() {
-      if (busy) return;
-      busy = true;
-      try {
-        await refreshPending(pending, async sid => {
-          if (!connected) return;
-          initial.delete(sid);
-          await refresh(await session(sid));
-        }, unavailable);
-        for (const [id, s] of initial) {
-          if (!connected || [...pending.values()].some(due => due <= Date.now())) break;
-          initial.delete(id);
-          try { await refresh(s, active[id] || null); } catch { pending.set(id, 0); }
-        }
-      } finally { busy = false; }
+    const running = new Set(), reads = new Map();
+    let timer;
+    function refresh(sid, s, status) {
+      return refreshOnce(reads, sid, async () => readAgent(s || await session(sid), status, jobsFor(sid)), publish);
+    }
+    function drain() {
+      return refreshPending(pending, sid => {
+        const s = initial.get(sid);
+        initial.delete(sid);
+        return refresh(sid, s, s ? active[sid] || null : undefined);
+      }, (sid, missing) => {
+        if (connection === refresh) unavailable(sid, missing);
+      }, Date.now(), running, initial.keys());
     }
     child.on('error', () => child.stdout.destroy());
     try {
@@ -214,26 +240,34 @@ function watch(lookback, publish, unavailable, connectionChanged) {
           for (const j of (await get('experimental/job').catch(() => ({ data: [] }))).data) {
             if (j.kind === 'shell') jobs.set(j.id, j);
           }
-          connected = true;
+          connection = refresh;
           connectionChanged(true);
           for (const s of list) {
             initial.set(s.id, s);
             publish(buildAgent(s, [], active[s.id], '', jobsFor(s.id)), true);
           }
-          for (const sid of Object.keys(active)) pending.set(sid, 0);
+          for (const sid of Object.keys(active)) { initial.delete(sid); pending.set(sid, 0); }
           // Coalesce bursts of tool events into one CLI refresh per session.
           timer = setInterval(drain, 800);
           drain();
         } else {
           const sid = eventSession({ type, data }, jobs);
-          if (sid) pending.set(sid, 0);
+          if (!sid) continue;
+          initial.delete(sid);
+          if (type === 'session.deleted') {
+            pending.delete(sid);
+            reads.delete(sid);
+            for (const j of jobsFor(sid)) jobs.delete(j.id);
+            unavailable(sid, true);
+          } else pending.set(sid, 0);
         }
       }
     } finally {
       clearInterval(timer);
+      reads.clear();
       child.kill();
-      if (connected) {
-        connected = false;
+      if (connection === refresh) {
+        connection = null;
         unavailable();
         connectionChanged(false);
       }
@@ -245,7 +279,7 @@ function watch(lookback, publish, unavailable, connectionChanged) {
     if (process.env.PATCHBAY_OPENCODE !== '0') setTimeout(retry, 15000);
   }
   retry();
-  return { get connected() { return connected; }, history: sid => events(sid, jobsFor(sid)), refresh, session };
+  return { get connected() { return !!connection; }, history: sid => events(sid, jobsFor(sid)), refresh: s => connection(s.id, s), session };
 }
 
-module.exports = { available, sessions, events, buildAgent, parseOpenCode, readAgent, eventSession, sessionMissing, refreshPending, watch };
+module.exports = { available, sessions, events, buildAgent, parseOpenCode, readAgent, eventSession, sessionMissing, refreshPending, refreshOnce, watch };

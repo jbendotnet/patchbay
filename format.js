@@ -21,4 +21,4 @@ function toolLine(name, input) {
   return line;
 }
 
-module.exports = { clip, oneLine, toolSummary, toolLine };
+module.exports = { clip, oneLine, toolLine };

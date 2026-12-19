@@ -6,15 +6,25 @@ const isRunStart = e => e.k === 'user' && !/^\s*(<(task-notification|agent-messa
 
 function runsOf(sid, agents, events) {
   const lead = events.get(sid) || [], starts = lead.filter(isRunStart);
+  // A helper can finish a call after the lead has received its next prompt.
+  const callTimes = new Map();
+  for (const a of agents.values()) if (a.engine === 'opencode') {
+    const times = new Map();
+    for (const e of events.get(a.id) || []) if (e.k === 'tool') times.set(e.id, e.t);
+    callTimes.set(a.id, times);
+  }
   return starts.map((u, i) => {
     const next = starts[i + 1]?.t ?? Infinity;
-    const inRun = e => e.t >= u.t && e.t < next;
-    const steps = new Map([[sid, lead.filter(inRun)]]), team = [];
+    const inRun = (id, evs) => evs.filter(e => {
+      const t = e.k === 'tres' ? callTimes.get(id)?.get(e.id) ?? e.t : e.t;
+      return t >= u.t && t < next;
+    });
+    const steps = new Map([[sid, inRun(sid, lead)]]), team = [];
     for (const a of agents.values()) {
       if (a.id === sid) continue;
       const evs = events.get(a.id) || [];
       // OpenCode can resume the same helper on another prompt. Claude helpers belong to their starting run.
-      const mine = a.engine === 'opencode' ? evs.filter(inRun) : evs.length && inRun(evs[0]) ? evs : [];
+      const mine = a.engine === 'opencode' ? inRun(a.id, evs) : evs[0]?.t >= u.t && evs[0].t < next ? evs : [];
       if (!mine.length) continue;
       team.push(a.id);
       steps.set(a.id, mine);
@@ -44,4 +54,12 @@ async function readHistory(state, sid, getJSON) {
   return state.hist;
 }
 
-if (typeof module !== 'undefined') module.exports = { runsOf, readHistory };
+async function readLive(state, id, getJSON) {
+  const previous = state.events.get(id);
+  const events = await getJSON(`/api/agents/${encodeURIComponent(id)}/events`);
+  if (!state.agents.has(id) || state.events.get(id) !== previous) return;
+  state.events.set(id, events);
+  state.full.add(id);
+}
+
+if (typeof module !== 'undefined') module.exports = { runsOf, readHistory, readLive };
