@@ -181,7 +181,7 @@ function analyze(sessions, mdTime = instructionTime) {
       let g = groups.get(key);
       if (!g) groups.set(key, g = { sids: new Set(), items: [] });
       g.sids.add(s.sid);
-      g.items.push(ref(s, f.t, { text: oneLine(f.cmd, 200), cmd, error: f.error }));
+      g.items.push(ref(s, f.t, { runT: f.runT, text: oneLine(f.cmd, 200), cmd, error: f.error }));
     }
     for (const g of groups.values()) if (g.sids.size >= 3 || (g.sids.size >= 2 && g.items.length >= 5)) {
       const items = newest(g.items);
@@ -231,13 +231,13 @@ function openCodeSession(team, events) {
     if (e.k === 'text') prev = e.s.slice(0, 400);
     if (e.k === 'tool') {
       run.actions++;
-      if (e.n === 'Bash') commands.set(e.id, e.d || e.s);
+      if (e.n === 'Bash') commands.set(e.id, { cmd: e.d || e.s, runT: run.t0 });
       if (READS.has(e.n)) run.reads++;
       if (e.n === 'Read') run.files.add(rel(cwd, e.path || e.s));
     }
     if (e.k === 'tres' && !e.ok && commands.has(e.id)) {
       const error = errorLine(e.s);
-      if (error && !BLOCKED.test(error)) s.fails.push({ t: e.t, cmd: commands.get(e.id), error });
+      if (error && !BLOCKED.test(error)) s.fails.push({ t: e.t, ...commands.get(e.id), error });
     }
   }
   return s;
@@ -291,6 +291,12 @@ function scan({ root, days = 60 }, extra = [], start = Date.now()) {
       if (include(s)) sessions.push(s);
     }
   }
+  const res = summarize(sessions, days, start);
+  if (extra.length) res.claudeOnly = summarize(sessions.slice(extra.length), days, start);
+  return res;
+}
+
+function summarize(sessions, days, start) {
   const res = analyze(sessions);
   res.days = days; res.at = Date.now(); res.ms = res.at - start;
   res.scanned = { sessions: sessions.length, runs: sessions.reduce((n, s) => n + s.runs.length, 0), hours: +(sessions.reduce((n, s) => n + s.runs.reduce((m, r) => m + r.busy, 0), 0) / 3600e3).toFixed(1) };

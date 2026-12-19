@@ -332,9 +332,9 @@ async function loadHistory(sid) {
   const history = await pending;
   if (!history || S.hist !== history) return;
   if (S.wantRun && !history.error) {
-    const t = S.wantRun, runs = history.runs;
+    const { t, runT = t } = S.wantRun, runs = history.runs;
     let i = runs.length - 1;
-    while (i > 0 && runs[i].t0 > t) i--;
+    while (i > 0 && runs[i].t0 > runT) i--;
     S.wantRun = null;
     if (runs[i]) { openRun(i); S.replay.t = clamp(t - 1500, runs[i].t0, runs[i].t1); }
   }
@@ -498,7 +498,7 @@ async function loadPatterns(fresh) {
   invalidate('patterns', 'top');
 }
 // Opens the session behind a piece of evidence and replays the run where it happened.
-async function goEvidence(sid, t) {
+async function goEvidence(sid, t, runT) {
   if (!S.agents.has(sid)) {
     const pat = S.pat;
     try {
@@ -508,7 +508,7 @@ async function goEvidence(sid, t) {
     }
     catch (e) { S.pat = { ...S.pat, error: e.message }; return invalidate('patterns'); }
   }
-  open(sid, null, t);
+  open(sid, null, { t, runT });
 }
 async function copyCorrections(btn) {
   const c = S.pat?.data?.corrections.find(x => x.cwd === btn.dataset.key);
@@ -528,7 +528,7 @@ function renderPatterns() {
   dirty.patterns = false;
   if (S.view !== 'patterns') return;
   const P = S.pat || {}, d = P.data;
-  const evRow = (e, detail) => `<button class="pt-ev" data-ev="${esc(e.sid)}|${e.t}" title="Replay this moment"><time>${day(e.t)} ${clock(e.t)}</time><span class="pt-ev-main"><span class="pt-ev-text">${esc(e.text)}</span>${detail ? `<span class="pt-ev-detail">${esc(detail)}</span>` : ''}</span><span class="pt-ev-sess">${esc(cut(e.title, 48))}</span></button>`;
+  const evRow = (e, detail) => `<button class="pt-ev" data-ev="${esc(e.sid)}|${e.t}|${e.runT ?? e.t}" title="Replay this moment"><time>${day(e.t)} ${clock(e.t)}</time><span class="pt-ev-main"><span class="pt-ev-text">${esc(e.text)}</span>${detail ? `<span class="pt-ev-detail">${esc(detail)}</span>` : ''}</span><span class="pt-ev-sess">${esc(cut(e.title, 48))}</span></button>`;
   const evList = (key, items, detail, n = 3) => {
     const all = S.patMore.has(key), shown = all ? items : items.slice(0, n);
     return `<div class="pt-evs">${shown.map(e => evRow(e, detail(e))).join('')}</div>${items.length > n ? `<button class="ghost pt-more" data-act="pt-more" data-key="${esc(key)}">${all ? 'Show fewer' : `Show ${items.length - n} more`}</button>` : ''}`;
@@ -649,7 +649,7 @@ function graph(a) {
     }
     // Processes go after the helpers, so each agent's helpers stay together.
     procsAt(H.events.get(a.id) || [], lead);
-    for (const h of team) if (byId.has(h.id)) procsAt(h.evs, byId.get(h.id));
+    for (const h of team) if (byId.has(h.id)) procsAt(H.events.get(h.id), byId.get(h.id));
     return { nodes, edges, root: lead, you };
   }
   const leadEvs = S.events.get(a.id) || [], start = [...leadEvs].reverse().find(isRunStart);
@@ -925,12 +925,12 @@ document.addEventListener('click', e => {
   const o = t.closest('[data-open]');
   if (o) return open(o.dataset.open);
   const ev = t.closest('[data-ev]');
-  if (ev) { const [sid, ts] = ev.dataset.ev.split('|'); return goEvidence(sid, +ts); }
+  if (ev) { const [sid, ts, runT] = ev.dataset.ev.split('|'); return goEvidence(sid, +ts, +runT); }
   const run = t.closest('[data-run]');
   if (run) {
     const i = run.dataset.run === 'live' ? null : +run.dataset.run, r = i != null && S.hist?.runs[i], a = S.agents.get(S.sel);
     // The session moved on since its history was read: read it again, then replay.
-    if (r && a && S.hist.at && a.lastTs > S.hist.at) { S.wantRun = r.t0; return loadHistory(S.sel); }
+    if (r && a && S.hist.at && a.lastTs > S.hist.at) { S.wantRun = { t: r.t0 }; return loadHistory(S.sel); }
     return openRun(i);
   }
   const proj = t.closest('[data-proj]');

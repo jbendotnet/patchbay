@@ -202,9 +202,15 @@ function refreshOnce(reads, sid, read, publish) {
   return task;
 }
 
+function queueInitial(initial, pending, active, retained) {
+  for (const sid of Object.keys(active)) { initial.delete(sid); pending.set(sid, 0); }
+  // A retained session outside the lookback needs an explicit lookup to confirm deletion.
+  for (const sid of retained) if (!initial.has(sid) && !pending.has(sid)) initial.set(sid, null);
+}
+
 // Events invalidate a session. Replace its recent messages atomically: tool states change in place,
 // and reconnecting or receiving several notifications for one call must not duplicate it.
-function watch(lookback, publish, unavailable, connectionChanged) {
+function watch(lookback, publish, unavailable, connectionChanged, retained) {
   const jobs = new Map();
   const jobsFor = sid => [...jobs.values()].filter(j => j.sessionID === sid);
   let connection;
@@ -219,13 +225,19 @@ function watch(lookback, publish, unavailable, connectionChanged) {
     function refresh(sid, s, status) {
       return refreshOnce(reads, sid, async () => readAgent(s || await session(sid), status, jobsFor(sid)), publish);
     }
+    function invalidate(sid) {
+      initial.delete(sid);
+      pending.delete(sid);
+      reads.delete(sid);
+      for (const j of jobsFor(sid)) jobs.delete(j.id);
+    }
     function drain() {
       return refreshPending(pending, sid => {
         const s = initial.get(sid);
         initial.delete(sid);
         return refresh(sid, s, s ? active[sid] || null : undefined);
       }, (sid, missing) => {
-        if (connection === refresh) unavailable(sid, missing);
+        if (connection?.refresh === refresh) unavailable(sid, missing);
       }, Date.now(), running, initial.keys());
     }
     child.on('error', () => child.stdout.destroy());
@@ -240,13 +252,13 @@ function watch(lookback, publish, unavailable, connectionChanged) {
           for (const j of (await get('experimental/job').catch(() => ({ data: [] }))).data) {
             if (j.kind === 'shell') jobs.set(j.id, j);
           }
-          connection = refresh;
+          connection = { refresh, invalidate };
           connectionChanged(true);
           for (const s of list) {
             initial.set(s.id, s);
             publish(buildAgent(s, [], active[s.id], '', jobsFor(s.id)), true);
           }
-          for (const sid of Object.keys(active)) { initial.delete(sid); pending.set(sid, 0); }
+          queueInitial(initial, pending, active, retained());
           // Coalesce bursts of tool events into one CLI refresh per session.
           timer = setInterval(drain, 800);
           drain();
@@ -254,19 +266,15 @@ function watch(lookback, publish, unavailable, connectionChanged) {
           const sid = eventSession({ type, data }, jobs);
           if (!sid) continue;
           initial.delete(sid);
-          if (type === 'session.deleted') {
-            pending.delete(sid);
-            reads.delete(sid);
-            for (const j of jobsFor(sid)) jobs.delete(j.id);
-            unavailable(sid, true);
-          } else pending.set(sid, 0);
+          if (type === 'session.deleted') unavailable(sid, true);
+          else pending.set(sid, 0);
         }
       }
     } finally {
       clearInterval(timer);
       reads.clear();
       child.kill();
-      if (connection === refresh) {
+      if (connection?.refresh === refresh) {
         connection = null;
         unavailable();
         connectionChanged(false);
@@ -279,7 +287,8 @@ function watch(lookback, publish, unavailable, connectionChanged) {
     if (process.env.PATCHBAY_OPENCODE !== '0') setTimeout(retry, 15000);
   }
   retry();
-  return { get connected() { return !!connection; }, history: sid => events(sid, jobsFor(sid)), refresh: s => connection(s.id, s), session };
+  return { get connected() { return !!connection; }, history: sid => events(sid, jobsFor(sid)),
+    refresh: s => connection.refresh(s.id, s), invalidate: sid => connection?.invalidate(sid), session };
 }
 
-module.exports = { available, sessions, events, buildAgent, parseOpenCode, readAgent, eventSession, sessionMissing, refreshPending, refreshOnce, watch };
+module.exports = { available, sessions, events, buildAgent, parseOpenCode, readAgent, eventSession, sessionMissing, refreshPending, refreshOnce, queueInitial, watch };

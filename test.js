@@ -112,6 +112,11 @@ assert.equal(x.status, 'idle');
   assert.equal(r.corrections.length, 1); assert.equal(r.corrections[0].total, 3); assert.equal(r.corrections[0].items[0].prev, 'I used the old API.');
   assert.equal(r.failures.length, 1, 'one repeated error; the permission refusals are not failures');
   assert.equal(r.failures[0].sessions, 3); assert.deepEqual(r.failures[0].cmds, ['grep']);
+  const extra = require('./patterns').openCodeSession([{ id: 'extra', location: { directory: '/project' } }], [{ k: 'user', s: 'hello', t: 1 }]);
+  const mixed = scan({ root, days: 1 }, [extra]);
+  assert.equal(mixed.scanned.sessions, 4);
+  assert.deepEqual(mixed.claudeOnly.sources, r.sources);
+  assert.deepEqual(mixed.claudeOnly.failures, r.failures);
   fs.rmSync(root, { recursive: true });
 }
 
@@ -187,6 +192,10 @@ async function testOpenCode() {
     const s = openCodeSession([session], evs);
     assert.equal(s.runs[0].reads, 1);
     assert.equal(s.fails[0].cmd, 'npm test');
+    const late = openCodeSession([session], [...evs.slice(0, 3), { k: 'user', s: 'Next', t: 4 }, { ...evs[3], t: 8 }]);
+    const [item] = analyze(['a', 'b', 'c'].map(sid => ({ ...late, sid })), () => null).failures[0].items;
+    assert.equal(item.runT, 1);
+    assert.equal(item.t, 8);
     assert.equal(analyze([s, { ...s, sid: 'ses_b' }], () => null).relearn[0].scans[0].sid, 'o:ses_a');
   }
 
@@ -229,6 +238,13 @@ async function testOpenCode() {
       assert.equal(first.steps.get(helper.id).at(-1).t, t);
       assert(!second.steps.has(helper.id));
     }
+    history.set(helper.id, [{ k: 'tool', bg: true, id: 'job', t: 2 }, { k: 'tool', id: 'b', t: 12 },
+      { k: 'bgend', id: 'job', t: 2000 }, { k: 'bgend', id: 'unknown', t: 2001 }]);
+    const [first, second, third] = runsOf('o:ses_p', team, history);
+    assert.equal(first.t1, 2000);
+    assert.deepEqual(first.steps.get(helper.id).map(e => e.k), ['tool', 'bgend']);
+    assert.deepEqual(second.steps.get(helper.id).map(e => e.id), ['b']);
+    assert.equal(third.steps.get(helper.id)[0].id, 'unknown');
   }
 
   // A broken session leaves the other projects, nested helpers and independent forks intact.
@@ -295,6 +311,14 @@ async function testOpenCode() {
     assert(pending.has('a'));
   }
 
+  // Reconnect checks retained IDs absent from the listing without displacing active reads.
+  {
+    const initial = new Map([[session.id, session], [lead.id, lead]]), pending = new Map();
+    require('./opencode').queueInitial(initial, pending, { [lead.id]: true }, [session.id, lead.id, 'older']);
+    assert.deepEqual([...pending], [[lead.id, 0]]);
+    assert.deepEqual([...initial], [[session.id, session], ['older', null]]);
+  }
+
   // Late success and failure from a disconnected stream cannot change the new state.
   {
     const reads = new Map(), seen = [];
@@ -344,7 +368,10 @@ async function testOpenCode() {
     publishOpenCode(buildAgent(lead));
     publishOpenCode(buildAgent(session));
     assert.equal(eventSession({ type: 'session.deleted', data: { sessionID: session.id } }), session.id);
-    const provider = { connected: true, history: async sid => {
+    const reads = new Map();
+    let finish;
+    const delayed = refreshOnce(reads, session.id, () => new Promise(resolve => { finish = resolve; }), publishOpenCode);
+    const provider = { connected: true, invalidate: sid => reads.delete(sid), history: async sid => {
       if (sid === session.id) throw missing;
       return [{ k: 'tool', child: 'older' }];
     }, session: async () => { throw missing; } };
@@ -353,7 +380,10 @@ async function testOpenCode() {
       return [];
     } }), /offline/);
     assert(agents.has(helper.id));
+    assert(reads.has(session.id));
     const replay = await history(id, provider);
+    finish(buildAgent(session));
+    await delayed;
     assert.deepEqual(replay.agents.map(a => a.id), [id]);
     assert.match(replay.warning, /deleted/);
     assert(!agents.has(helper.id));
@@ -398,7 +428,7 @@ async function testOpenCode() {
     assert(!live.events.has(helper.id));
   }
 
-  // A provider change invalidates cached Patterns and any scan still in flight.
+  // Provider churn leaves Claude results available to all waiters without caching stale data.
   {
     let scans = 0, finish;
     const scan = async () => ({ sources: {}, at: Date.now(), count: ++scans });
@@ -410,9 +440,12 @@ async function testOpenCode() {
     connectionChanged(false);
     connectionChanged(true);
     assert.equal(scans, 1);
-    finish({ sources: {}, at: Date.now(), count: 0 });
-    assert.equal((await old).count, 2);
-    assert.equal((await next).count, 2);
+    finish({ sources: { 'o:stale': [lead] }, count: 0, claudeOnly: { sources: {}, count: 42 } });
+    assert.equal((await old).count, 42);
+    assert.equal((await next).count, 42);
+    assert.match((await next).warning, /Claude Code only/);
+    assert.equal(await loadSession('o:stale', { connected: true, refresh: assert.fail }), false);
+    assert.equal(scans, 1);
     assert.equal((await getPatterns(false, scan)).count, 2);
     connectionChanged(false);
     assert.equal((await getPatterns(false, scan)).count, 3);

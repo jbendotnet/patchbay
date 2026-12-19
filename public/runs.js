@@ -16,7 +16,7 @@ function runsOf(sid, agents, events) {
   return starts.map((u, i) => {
     const next = starts[i + 1]?.t ?? Infinity;
     const inRun = (id, evs) => evs.filter(e => {
-      const t = e.k === 'tres' ? callTimes.get(id)?.get(e.id) ?? e.t : e.t;
+      const t = e.k === 'tres' || e.k === 'bgend' ? callTimes.get(id)?.get(e.id) ?? e.t : e.t;
       return t >= u.t && t < next;
     });
     const steps = new Map([[sid, inRun(sid, lead)]]), team = [];

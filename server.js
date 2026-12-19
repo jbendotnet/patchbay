@@ -504,7 +504,7 @@ async function history(id, provider = openCode) {
     if (!provider.connected) throw new Error('OpenCode disconnected');
     try { events[a.id] = await provider.history(a.sid); }
     catch (err) {
-      if (oc.sessionMissing(err) && agents.get(a.id) === a) unavailableOpenCode(a.sid, true);
+      if (oc.sessionMissing(err) && agents.get(a.id) === a) unavailableOpenCode(a.sid, true, provider);
       if (a.id === id) throw err;
       skipDeleted(err);
       continue;
@@ -537,18 +537,15 @@ function scanPatterns() {
 async function getPatterns(fresh, scan = scanPatterns) {
   if (patterns && !fresh && now() - patterns.at < 5 * 60e3) return patterns;
   if (patternsJob) return patternsJob;
-  // Finish the current worker before rescanning with the latest provider state.
+  const start = revision;
   patternsJob = (async () => {
-    for (;;) {
-      const start = revision;
-      try {
-        const { sources, ...result } = await scan();
-        if (start !== revision) continue;
-        patternSources = new Map(Object.entries(sources));
-        patterns = result;
-        return result;
-      } catch (err) { if (start === revision) throw err; }
-    }
+    const { claudeOnly, ...combined } = await scan();
+    const stale = start !== revision;
+    const { sources, ...result } = stale && claudeOnly ? claudeOnly : combined;
+    patternSources = new Map(Object.entries(sources));
+    if (stale) result.warning = 'OpenCode changed during the scan. Showing Claude Code only. Select “Read again” to retry.';
+    else patterns = result;
+    return result;
   })();
   try { return await patternsJob; }
   finally { patternsJob = null; }
@@ -573,7 +570,7 @@ async function loadSession(id, provider = openCode) {
       try { await provider.refresh(s); }
       catch (err) {
         if (!oc.sessionMissing(err)) throw err;
-        unavailableOpenCode(s.id, true);
+        unavailableOpenCode(s.id, true, provider);
         if ('o:' + s.id === id) return false;
       }
     }
@@ -655,8 +652,9 @@ function publishOpenCode(data, initial) {
   if (clients.size) pendEv.set(a.id, a.events);
 }
 
-function unavailableOpenCode(sid, missing) {
+function unavailableOpenCode(sid, missing, provider = openCode) {
   if (missing) {
+    provider?.invalidate?.(sid);
     const id = 'o:' + sid;
     agents.delete(id);
     dirty.delete(id);
@@ -673,7 +671,8 @@ function unavailableOpenCode(sid, missing) {
 }
 
 function start() {
-  openCode = oc.watch(LOOKBACK_MS, publishOpenCode, unavailableOpenCode, connectionChanged);
+  openCode = oc.watch(LOOKBACK_MS, publishOpenCode, unavailableOpenCode, connectionChanged,
+    () => [...agents.values()].filter(a => a.engine === 'opencode').map(a => a.sid));
   watchRoot(CLAUDE_ROOT, 3);
   watchRoot(CODEX_ROOT, 4);
   readRegistry();
