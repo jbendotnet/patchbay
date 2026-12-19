@@ -69,7 +69,20 @@ function soon(...keys) { keys.forEach(k => soonKeys.add(k)); soonT ||= setTimeou
 const ALL = ['top', 'side', 'home', 'canvas', 'panel', 'runs', 'patterns'];
 
 const title = a => a?.title || (a?.kind === 'subagent' ? a.agentType || 'Helper' : a?.sid ? `Session ${a.sid.slice(0, 8)}` : 'Agent');
-const display = a => (a.status === 'working' && Date.now() - a.lastTs > 10 * 60e3) ? 'stalled' : a.status;
+// Helpers run inside their lead's process, so the lead's running state is theirs.
+const leadOf = a => { while (a?.kind === 'subagent' && S.agents.has(a.parentId)) a = S.agents.get(a.parentId); return a; };
+// term: Claude Code lists the session as running, with its status. closedAt: when it stopped being listed.
+const ended = a => { const L = leadOf(a); return !!(L?.closedAt && !L.term); };
+function display(a) {
+  const L = leadOf(a);
+  if (a === L && a.term?.status === 'waiting') return 'waiting';
+  if (a.status !== 'working') return a.status;
+  if (ended(a)) return 'stalled';
+  if (Date.now() - a.lastTs < 10 * 60e3) return 'working';
+  // Quiet for 10 min: Claude Code's own status says whether it still works; without it, it was probably closed.
+  if (a === L && a.term) return a.term.status === 'idle' ? 'idle' : 'working';
+  return 'stalled';
+}
 const busyHelpers = a => (S.kids.get(a.id) || []).reduce((n, k) => n + (display(k) === 'working' ? 1 : 0) + busyHelpers(k), 0);
 // A lead that finished its own turn but still has helpers at work is, for you, still working.
 // shortcut: a background command counts as awaited for its first 30 min (a dev server runs for hours; nothing says which is which).
@@ -117,13 +130,15 @@ function nowText(a) {
 }
 function sentence(a) {
   const st = display(a);
+  // A prompt in its terminal (a permission request, for one): the transcript shows the step it wants to take.
+  if (st === 'waiting' && a.status !== 'waiting') return a.status === 'working' && /^(?!(Agent|Task): )[^:\s]+: /.test(a.activity || '') ? `Waiting for your OK in its terminal. Next step: ${nowText(a)}` : 'Waiting for you in its terminal';
   const busy = st === 'idle' || st === 'done' || /^(Agent|Task): /.test(a.activity || '') ? busyHelpers(a) : 0;
   if (st === 'working' && !busy) return nowText(a);
   if (busy) return `Waiting for ${plural(busy, 'helper')} to finish`;
   const bg = st === 'idle' || st === 'done' ? awaiting(a) : [];
   if (bg.length) return bg.length > 1 ? `Waiting for ${bg.length} background commands` : `Waiting for its background command: ${cut(bg[0].s, 70)}`;
   if (st === 'waiting') return (a.activity || '').startsWith('ExitPlanMode') ? 'Has a plan ready for you to approve' : 'Is asking you a question';
-  if (st === 'stalled') return `Went quiet ${ago(a.lastTs)}. It was probably closed.`;
+  if (st === 'stalled') return ended(a) ? `Stopped: Claude Code was closed ${ago(leadOf(a).closedAt)}, in the middle of its work.` : `Went quiet ${ago(a.lastTs)}. It was probably closed.`;
   if (a.kind === 'subagent') return a.lastText ? `Done: ${cut(plain(a.lastText), 200)}` : 'Done';
   return a.lastText ? `Answered: ${cut(plain(a.lastText), 200)}` : 'No answer yet';
 }
@@ -408,7 +423,7 @@ function renderTop() {
       ${r ? `<span class="pill replaying"><span class="lamp" data-status="waiting"></span>Replaying the run of ${clock(r.t0)}</span>`
         : `<span class="pill" data-status="${st}"><span class="lamp" data-status="${st}"></span>${team.length ? `Team of ${team.length + 1} agents${busy ? `, ${busy} working` : ''}` : st === 'working' ? 'Working alone' : 'Works alone'}</span>`}
       <span class="grow"></span><span class="meta">${esc(base(a.cwd))}, last active ${ago(a.lastTs)}</span>
-      ${r ? '<button data-run="live">Back to live</button>' : patBtn}`;
+      ${r ? '<button data-run="live">Back to live</button>' : `${a.term ? termBtn(a) : ''}${patBtn}`}`;
   } else {
     const working = [...S.agents.values()].filter(isTop).filter(x => effective(x) === 'working').length;
     html = `${brand}<span class="crumb">/</span><span class="top-title">All agents</span><span class="grow"></span><span class="meta">${plural(working, 'session')} working right now</span>${patBtn}`;
@@ -642,7 +657,10 @@ function graph(a) {
       edges.push({ from: node.key, to: child.key, label: title(k), cls: st === 'working' ? 'flow' : back ? 'back' : 'done' });
     }
     const now = Date.now(), t0 = (x.kind === 'subagent' ? evs : turnOf(evs))[0]?.t ?? 0;
-    const procs = procsOf(evs, now, 4000).filter(p => p.status === 'running' || p.t0 >= t0);
+    // At a prompt in its terminal, the pending shell call has not started: it waits for your OK, not on a process.
+    // shortcut: the prompt is per session, so another agent's running shell command hides too while it is up.
+    const held = leadOf(x)?.term?.status === 'waiting';
+    const procs = procsOf(evs, now, 4000).filter(p => (p.status === 'running' || p.t0 >= t0) && !(held && !p.bg && p.status === 'running'));
     // Started before the events we hold: the agent's own list of what still runs in the background.
     for (const b of Object.values(x.background || {})) if (!procs.some(p => p.id === b.id)) procs.push({ id: b.id, bg: true, monitor: b.n === 'Monitor', title: b.s, cmd: b.d || b.s, t0: b.t, t1: null, status: 'running', summary: '', events: [] });
     attachProcs(nodes, edges, node, procs, now, 4000, display(x) === 'working');
@@ -849,10 +867,22 @@ function panelInfo() {
   if (!x) return null;
   if (!S.full.has(id)) loadFull(id);
   const evs = S.events.get(id) || [], st = effective(x);
-  return { title: title(x), body: `<div data-status="${st}"><p class="status-line">${esc(sentence(x))}</p></div>
+  return { title: title(x), body: `<div data-status="${st}"><p class="status-line">${esc(sentence(x))}</p></div>${leadOf(x)?.term ? `<p>${termBtn(leadOf(x))}</p>` : ''}
     <dl>${x.model ? `<dt>Model</dt><dd>${esc(shortModel(x.model))}</dd>` : ''}<dt>Actions</dt><dd>${x.tools}</dd><dt>Memory used</dt><dd>${kfmt(x.ctx)} tokens</dd><dt>Started</dt><dd>${esc(origin(x))}</dd><dt>Folder</dt><dd title="${esc(x.cwd)}">${esc(x.cwd || '')}</dd>${x.sid ? `<dt>Session</dt><dd>${esc(x.sid)}</dd>` : ''}</dl>
     <h3>Its latest turn, step by step</h3>${turnOf(evs).some(e => e.k === 'tool') ? stepsHtml(turnOf(evs)) : '<p class="help">No actions in its latest turn.</p>'}
     <hr class="divider"><h3>Conversation</h3>${convo(evs) || '<p class="help">No messages yet.</p>'}` };
+}
+const termBtn = a => `<button data-act="terminal" data-id="${esc(a.id)}" title="Bring forward the terminal where this session runs">Go to its terminal</button>`;
+async function goTerminal(id) {
+  let r, body;
+  try { r = await fetch(`/api/agents/${encodeURIComponent(id)}/terminal`, { method: 'POST' }); body = await r.json(); }
+  catch { return toast('Cannot reach Patchbay. Check that it is still running.'); }
+  toast(r.ok ? body.message : body.error);
+}
+function toast(text) {
+  const el = $('#toast');
+  el.textContent = text; el.hidden = false;
+  clearTimeout(el._t); el._t = setTimeout(() => { el.hidden = true; }, 6000);
 }
 function renderPanel() {
   dirty.panel = false;
@@ -898,6 +928,7 @@ document.addEventListener('click', e => {
   else if (act === 'patterns-refresh') loadPatterns(true);
   else if (act === 'pt-more') { const k = t.closest('[data-key]').dataset.key; S.patMore.has(k) ? S.patMore.delete(k) : S.patMore.add(k); invalidate('patterns'); }
   else if (act === 'pt-copy') copyCorrections(t.closest('[data-key]'));
+  else if (act === 'terminal') goTerminal(t.closest('[data-id]').dataset.id);
   else if (act === 'older') { S.showOlder = !S.showOlder; invalidate('side'); }
   else if (act === 'close-panel') { S.node = null; invalidate('canvas', 'panel'); }
   else if (act === 'rp-play') togglePlay();

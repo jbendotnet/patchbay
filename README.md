@@ -2,7 +2,7 @@
 
 See what your Claude Code agents are doing, live: every session, the helpers (subagents) it started, the tools and commands each one is running, and what it is waiting for. Replay any prompt you sent as an animation, and find the work your agents keep redoing from one session to the next.
 
-Patchbay is a single Node process with no dependencies. It reads the transcripts Claude Code (and Codex) already write on your computer and shows them in your browser. It only reads: it never starts, stops or changes an agent, and nothing leaves your machine.
+Patchbay is a single Node process with no dependencies. It reads the transcripts Claude Code (and Codex) already write on your computer and shows them in your browser. It never starts, stops or changes an agent, and nothing leaves your machine. Its one action is bringing forward the terminal where a session runs.
 
 ![A lead agent hands work to three helpers, one of which starts its own helper; their tools, shell commands and a background test suite light up as they run](docs/media/videos/02-live-team.gif)
 
@@ -28,11 +28,13 @@ npx github:ktataa/patchbay
 
 ## What you see
 
-**Sessions, by project.** The sidebar lists the sessions on this computer from the last 24 hours, grouped by project folder. A light shows each one's state: amber working, teal finished, violet needs you (a question or a plan to approve), grey went quiet. Sessions waiting for you are pinned on top.
+**Sessions, by project.** The sidebar lists the sessions on this computer from the last 24 hours, grouped by project folder. A light shows each one's state: amber working, teal finished, violet needs you (a question, a plan to approve, or a permission prompt in its terminal), grey stopped or went quiet. Sessions waiting for you are pinned on top.
 
 **One session as a graph.** Pick a session to see it left to right: your prompt, the lead agent, and the helpers it started (and theirs), each connection labelled with the task it handed over. Every card says, in plain words, what that agent is doing right now, how long it has been at it, and its last few actions.
 
 **Tools and processes.** Under each agent hang the tools it used in its current turn, one node per kind: Terminal, Read files, Edit files, Search code, Web, each MCP server by name, Skills, To-do list. A call in flight lights its line; the result flashes back green, or red if it failed. Background commands, watchers and shell commands that run 5 seconds or more get their own node beside the agent, with a line that reads *waiting for it* while the agent waits.
+
+**Live state, and a way back to the terminal.** Claude Code keeps its own list of running sessions, and Patchbay reads it every 2 seconds. A session stuck at a permission prompt shows as *needs you*, with the step it wants to take. A session whose Claude Code was closed mid-work says so, instead of looking busy forever. While a session runs, **Go to its terminal** (in the header, or on any of its agents) brings that terminal forward. On macOS, this opens the exact tab in Terminal and iTerm2, and the right window in VS Code, Cursor and Windsurf.
 
 **Every prompt is a run.** The bar at the bottom lists one run per prompt you sent. Pick one to replay it: play, pause, scrub, speed from 1× to 256×. Helpers, tools and processes appear when they started and light up at every call. **Live** brings you back to now.
 
@@ -76,7 +78,7 @@ PORT=5000 LOOKBACK_HOURS=48 npm start
 Your transcripts hold your prompts, your code and whatever your agents read, so Patchbay treats them as private:
 
 - It listens on `127.0.0.1` only, and answers only to `localhost` (this blocks DNS rebinding).
-- It refuses anything but reads, and refuses requests made by other websites open in your browser.
+- It refuses anything but reads, except **Go to its terminal**, which only Patchbay's own page can ask for. It brings a window forward and never types into it. It also refuses requests made by other websites open in your browser.
 - The page runs only its own script (a strict Content Security Policy), and all transcript text is escaped before display.
 - It makes no network requests of its own and writes nothing to disk. Your browser only remembers your view (selected session, folded projects, zoom).
 
@@ -84,11 +86,19 @@ Do not expose its port to a network: anyone who can reach it can read your trans
 
 ## How it works
 
-`server.js` watches `~/.claude/projects` (each session, and its helpers in `subagents/`) and `~/.codex/sessions`, parses new transcript lines as they are written, and streams the changes to the page over Server-Sent Events. A session's full history is read on demand when you open it, to build its runs. `patterns.js` scans weeks of history in a worker thread, so the live view never stalls. `public/` is the page: plain HTML, CSS and JavaScript.
+`server.js` watches `~/.claude/projects` (each session, and its helpers in `subagents/`) and `~/.codex/sessions`, reads Claude Code's list of running sessions in `~/.claude/sessions`, parses new transcript lines as they are written, and streams the changes to the page over Server-Sent Events. A session's full history is read on demand when you open it, to build its runs. `patterns.js` scans weeks of history in a worker thread, so the live view never stalls. `public/` is the page: plain HTML, CSS and JavaScript.
 
 ## Limits
 
 - **Transcripts are an internal format.** Claude Code does not document them, and an update may change them and break parts of the picture until Patchbay catches up.
+- **Going to the terminal is macOS only.**
+  - **Terminal:** opens the exact tab.
+  - **iTerm2:** should open the exact tab, but this is untested.
+  - **VS Code and its forks:** opens the right window, matched by folder name, but not the terminal panel's tab.
+  - **Any other app:** brought forward as a whole.
+  - **tmux:** not supported yet.
+
+  macOS may ask once for permission to control Terminal or iTerm2. The list of running sessions is undocumented too.
 - **Codex support is basic.** Codex sessions are listed and followed live, but helpers, background commands and Patterns are Claude Code only.
 - **Tested on macOS.** Linux should work (Node 20+ watches folders recursively there too); Windows is untested.
 - **A background command counts as awaited for its first 30 minutes.** A test suite and a dev server look the same in a transcript.

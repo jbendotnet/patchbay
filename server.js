@@ -6,11 +6,14 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { Worker } = require('worker_threads');
+const { execFile } = require('child_process');
 
 const PORT = +process.env.PORT || 4317;
 const HOME = os.homedir();
 // Same overrides as the tools themselves: CLAUDE_CONFIG_DIR for Claude Code, CODEX_HOME for Codex.
-const CLAUDE_ROOT = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects');
+const CLAUDE_HOME = process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude');
+const CLAUDE_ROOT = path.join(CLAUDE_HOME, 'projects');
+const REGISTRY = path.join(CLAUDE_HOME, 'sessions');
 const CODEX_ROOT = path.join(process.env.CODEX_HOME || path.join(HOME, '.codex'), 'sessions');
 const LOOKBACK_MS = (+process.env.LOOKBACK_HOURS || 24) * 3600e3;
 const TAIL_BYTES = 512 * 1024;
@@ -352,6 +355,119 @@ function watchRoot(root, depth) {
   } catch (e) { console.error(`Cannot watch ${root}: ${e.message}`); }
 }
 
+// ---------- running sessions: Claude Code's own list of them ----------
+// Claude Code writes sessions/<pid>.json for each running session (undocumented). Its status says whether the
+// session is busy, idle, or waiting at a prompt in its terminal (a permission request, for one).
+let running = new Map(); // agent id -> { pid, status }
+const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+function readRegistry() {
+  let names;
+  try { names = fs.readdirSync(REGISTRY).filter(n => n.endsWith('.json')); } catch { return; }
+  const seen = new Map();
+  for (const n of names) {
+    let d;
+    try { d = JSON.parse(fs.readFileSync(path.join(REGISTRY, n), 'utf8')); } catch { return; } // being rewritten: wait for the next pass rather than call it closed
+    if (d && typeof d.sessionId === 'string' && Number.isInteger(d.pid) && alive(d.pid)) seen.set(idFor('claude', d.sessionId), { pid: d.pid, status: String(d.status || '') });
+  }
+  for (const [id, r] of seen) {
+    const a = agents.get(id);
+    if (a && (a.term?.status !== r.status || a.closedAt)) { a.term = { status: r.status }; a.closedAt = 0; touch(a); }
+  }
+  for (const id of running.keys()) {
+    const a = agents.get(id);
+    if (!seen.has(id) && a?.term) { a.term = null; a.closedAt = now(); touch(a); }
+  }
+  running = seen;
+}
+
+// ---------- the one action: bring a session's terminal forward (macOS) ----------
+const sh = (cmd, args) => new Promise(ok => execFile(cmd, args, { timeout: 8000 }, (err, out) => ok({ err, out: String(out || '').trim() })));
+// The terminal device of a process, and the app that hosts it: the first ancestor inside an .app bundle,
+// skipping bundles that tools carry inside a framework (Python's, for one).
+async function hostOf(pid) {
+  const procs = new Map();
+  for (const line of (await sh('ps', ['-axo', 'pid=,ppid=,tty=,comm='])).out.split('\n')) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
+    if (m) procs.set(+m[1], { ppid: +m[2], tty: m[3], comm: m[4] });
+  }
+  const me = procs.get(pid);
+  if (!me) return null;
+  let app = null, tmux = false;
+  for (let p = me, i = 0; p && i < 50; p = procs.get(p.ppid), i++) {
+    if (path.basename(p.comm).startsWith('tmux')) tmux = true;
+    const m = p.comm.match(/^(.*?\.app)\//);
+    if (m && !m[1].includes('.framework/')) { app = m[1]; break; }
+  }
+  return { tty: /^ttys\d+$/.test(me.tty) ? `/dev/${me.tty}` : null, app, tmux };
+}
+// Apps that can select the exact tab showing a terminal device. The tty is checked above, so it is safe to embed.
+const PICK_TAB = {
+  Terminal: tty => `tell application id "com.apple.Terminal"
+  repeat with w in windows
+    repeat with t in tabs of w
+      if tty of t is "${tty}" then
+        set selected of t to true
+        set index of w to 1
+        activate
+        return "ok"
+      end if
+    end repeat
+  end repeat
+end tell
+return "missing"`,
+  iTerm: tty => `tell application id "com.googlecode.iterm2"
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        if tty of s is "${tty}" then
+          tell w to select
+          tell t to select
+          tell s to select
+          activate
+          return "ok"
+        end if
+      end repeat
+    end repeat
+  end repeat
+end tell
+return "missing"`,
+};
+// VS Code and its forks cannot pick a terminal from outside, but their CLI lists the open windows, titled with
+// their folder's name: opening that folder focuses its window.
+const EDITORS = { 'Visual Studio Code': 'code', 'Visual Studio Code - Insiders': 'code-insiders', Cursor: 'cursor', Windsurf: 'windsurf', VSCodium: 'codium' };
+async function editorFolder(app, name, cwd) {
+  const { out } = await sh(path.join(app, 'Contents', 'Resources', 'app', 'bin', EDITORS[name]), ['--status']);
+  const names = new Set();
+  for (const m of out.matchAll(/Window \((.*)\)\s*$/gm)) for (const part of m[1].split(' — ')) names.add(part.trim());
+  return pickFolder(names, cwd);
+}
+// The deepest folder holding cwd whose name is a window's.
+// shortcut: matches by name, so a window on another folder with the same name makes the editor open a new window; read the full path from the editor if that bites.
+const pickFolder = (names, cwd) => { for (let d = cwd; d && d !== path.dirname(d); d = path.dirname(d)) if (names.has(path.basename(d))) return d; return null; };
+
+async function showTerminal(id) {
+  let a = agents.get(id);
+  while (a?.kind === 'subagent' && agents.has(a.parentId)) a = agents.get(a.parentId); // helpers run inside their lead's process
+  const r = a && running.get(a.id);
+  if (!r) return [404, { error: 'This session is not running anymore.' }];
+  if (process.platform !== 'darwin') return [501, { error: 'Going to the terminal works on macOS only for now.' }];
+  const h = await hostOf(r.pid);
+  if (!h?.app) return [404, { error: h?.tmux ? 'This session runs inside tmux, which Patchbay cannot switch to yet.' : 'Patchbay cannot tell which app shows this session.' }];
+  const name = path.basename(h.app, '.app'), tab = h.tty && PICK_TAB[name];
+  if (tab) {
+    const { err, out } = await sh('osascript', ['-e', tab(h.tty)]);
+    if (!err && out === 'ok') return [200, { message: `Opened its tab in ${name}.` }];
+    if (err && /-1743|not authori[sz]ed/i.test(err.message)) return [403, { error: `macOS did not let Patchbay control ${name}. Allow it in System Settings, Privacy & Security, Automation.` }];
+  }
+  const folder = EDITORS[name] ? await editorFolder(h.app, name, a.cwd) : null;
+  const { err } = await sh('open', ['-a', h.app, ...(folder ? [folder] : [])]);
+  if (err) return [500, { error: `Could not bring ${name} forward.` }];
+  if (folder) return [200, { message: `Brought forward the ${name} window for ${path.basename(folder)}. The session is in its terminal panel.` }];
+  if (tab) return [200, { message: `Brought ${name} forward, but none of its tabs shows this session.` }];
+  if (EDITORS[name]) return [200, { message: `Brought ${name} forward. Patchbay could not tell which window: look for ${path.basename(a.cwd || '') || 'this session'}.` }];
+  return [200, { message: `Brought ${name} forward. Patchbay cannot pick the tab in ${name}: look for the one running this session.` }];
+}
+
 // ---------- history: a session's full transcript, rebuilt on demand ----------
 const HISTORY_MAX = 40 * 1024 * 1024;
 function fullEvents(id) {
@@ -413,6 +529,12 @@ function route(req, res) {
   // Other pages open in your browser (even on another localhost port) may not make Patchbay read or scan anything.
   const site = req.headers['sec-fetch-site'];
   if (site && site !== 'same-origin' && site !== 'none') return send(res, 403, { error: 'Requests from other sites are refused.' });
+  const term = req.method === 'POST' && p.match(/^\/api\/agents\/(.+)\/terminal$/);
+  // Its only action, so it takes a request from Patchbay's own page and nothing else.
+  if (term && req.headers.origin === `http://${req.headers.host}`) {
+    showTerminal(decodeURIComponent(term[1])).then(([code, o]) => send(res, code, o), e => send(res, 500, { error: e.message }));
+    return;
+  }
   if (req.method !== 'GET') return send(res, 405, { error: 'Patchbay only shows what your agents do. It changes nothing.' });
   if (p === '/events') {
     res.writeHead(200, { ...HEADERS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
@@ -444,6 +566,8 @@ function route(req, res) {
 function start() {
   watchRoot(CLAUDE_ROOT, 3);
   watchRoot(CODEX_ROOT, 4);
+  readRegistry();
+  setInterval(readRegistry, 2000);
   http.createServer((req, res) => { try { route(req, res); } catch (e) { console.error(e); if (!res.headersSent) send(res, 500, { error: e.message }); } })
     .on('error', e => {
       console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use. Is Patchbay already running? Pick another port: PORT=4318 npm start` : e.message);
@@ -453,4 +577,4 @@ function start() {
 }
 
 if (require.main === module) start();
-module.exports = { parseClaude, parseCodex, ensureAgent, agents, toolSummary, toolOwner, blankAgent };
+module.exports = { parseClaude, parseCodex, ensureAgent, agents, toolSummary, toolOwner, blankAgent, readRegistry, pickFolder, hostOf, PICK_TAB };

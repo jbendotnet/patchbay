@@ -1,7 +1,10 @@
 // Self-check for transcript parsing and patterns. Run: npm test
 'use strict';
 const assert = require('assert');
-const { parseClaude, parseCodex, ensureAgent, agents } = require('./server');
+// Claude Code's list of running sessions is read from a temp folder (set before server.js reads its config).
+const regHome = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'pb-reg-'));
+process.env.CLAUDE_CONFIG_DIR = regHome;
+const { parseClaude, parseCodex, ensureAgent, agents, readRegistry, pickFolder } = require('./server');
 
 // Claude transcript: prompt -> tool call -> result -> final answer
 const a = ensureAgent('c:s1', { sid: 's1' });
@@ -106,6 +109,30 @@ assert.equal(x.status, 'idle');
   assert.equal(r.failures.length, 1, 'one repeated error; the permission refusals are not failures');
   assert.equal(r.failures[0].sessions, 3); assert.deepEqual(r.failures[0].cmds, ['grep']);
   fs.rmSync(root, { recursive: true });
+}
+
+// Running sessions: a live entry sets the status; a file caught mid-write is not a close; a vanished entry is.
+{
+  const fs = require('fs'), path = require('path');
+  const reg = path.join(regHome, 'sessions'); fs.mkdirSync(reg);
+  const s = ensureAgent('c:live1', { sid: 'live1', status: 'working' }), f = path.join(reg, `${process.pid}.json`);
+  fs.writeFileSync(f, JSON.stringify({ pid: process.pid, sessionId: 'live1', status: 'waiting' }));
+  readRegistry();
+  assert.deepEqual(s.term, { status: 'waiting' });
+  fs.writeFileSync(f, '{"pid": ');
+  readRegistry();
+  assert.deepEqual(s.term, { status: 'waiting' }, 'a half-written file must not close the session');
+  fs.writeFileSync(path.join(reg, '999999.json'), JSON.stringify({ pid: 999999, sessionId: 'gone', status: 'busy' }));
+  fs.writeFileSync(f, JSON.stringify({ pid: process.pid, sessionId: 'live1', status: 'busy' }));
+  readRegistry();
+  assert.equal(s.term.status, 'busy');
+  fs.rmSync(f);
+  readRegistry();
+  assert.equal(s.term, null);
+  assert.ok(s.closedAt > 0);
+  assert.equal(pickFolder(new Set(['main.js', 'a', 'b']), '/a/b/c'), '/a/b');
+  assert.equal(pickFolder(new Set(['bc']), '/a/b'), null);
+  fs.rmSync(regHome, { recursive: true });
 }
 
 console.log(`ok (${agents.size} agents parsed)`);
