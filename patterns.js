@@ -27,6 +27,74 @@ function errorLine(s) {
 const errorSig = e => e.toLowerCase().replace(/\S*\*\S*/g, '<glob>').replace(/(\/[\w.@~+-]+)+\/?/g, '<path>').replace(/'[^']*'|"[^"]*"/g, '<name>').replace(/\d+/g, 'n').slice(0, 100);
 // Refused by your permissions or by you, not a command that went wrong.
 const BLOCKED = /Permission for this (action|command) was denied|auto mode classifier|gave no verdict|doesn't want to proceed|next message may contain|blocked by a hook/i;
+const median = xs => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[s.length >> 1]; };
+const skillKey = s => String(s || '').split(':').pop(); // a plugin's skill is plugin:name
+// claude.ai connectors are named by an id: their tools' common prefix (ZohoMail_send...) says what they are.
+function serverLabel(server, toolNames) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-/.test(server)) return server.replace(/^claude_ai_/, '').replace(/^plugin_/, '').replace(/[_-]+/g, ' ');
+  const pre = {};
+  for (const n of toolNames) { const m = /^([A-Za-z][A-Za-z0-9]{2,})_/.exec(n); if (m) pre[m[1]] = (pre[m[1]] || 0) + 1; }
+  const names = Object.entries(pre).sort((x, y) => y[1] - x[1]).map(([n]) => n);
+  return names.length ? names.slice(0, 2).join(', ') + (names.length > 2 ? '…' : '') : `Connector ${server.slice(0, 8)}`;
+}
+const parse = line => { try { return JSON.parse(line); } catch { return null; } };
+const tsOf = line => Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1] || '') || 0;
+// The toolbox: what a session used (skills, MCP servers, hooks), what it had installed, and what Claude Code recorded it cost.
+const newToolbox = () => ({ skills: {}, slash: {}, mcp: {}, hooks: {}, procs: {}, listing: null, servers: {}, pend: new Map(), go: new Map() });
+// A Stop hook is named by its script: several can run at the end of every turn.
+const stopName = cmd => { const c = String(cmd || '').trim(), f = c.split(/\s+/).find(x => /[\\/]/.test(x)); return `Stop: ${f ? path.basename(f.replace(/["']/g, '')) : c.length > 48 ? c.slice(0, 47) + '…' : c}`; };
+// ok: true, false, or null when the record does not say which hook failed.
+function hook(tb, name, ms, ok) { const h = tb.hooks[name] ||= { runs: 0, failed: 0, unknown: 0, ms: [] }; h.runs++; h.ms.push(ms || 0); if (ok === false) h.failed++; if (ok === null) h.unknown++; }
+function toolUse(tb, b, t) {
+  if (b.name === 'Skill') { const k = skillKey(b.input?.skill); if (k) (tb.skills[k] ||= { name: String(b.input.skill), calls: 0 }).calls++; }
+  else if (b.name?.startsWith('mcp__')) tb.pend.set(b.id, { n: b.name, t });
+}
+// Lines only the toolbox reads. Returns true when the line needs nothing else.
+function toolboxLine(tb, line) {
+  if (line.includes('"type":"call-started"')) { const d = parse(line); if (d?.toolUseId && tb.pend.has(d.toolUseId)) tb.go.set(d.toolUseId, Date.parse(d.timestamp) || 0); return true; }
+  if (line.includes('"type":"cost-state"')) { const d = parse(line); if (d) tb.procs[d.startTime || 0] = +d.totalCostUSD || 0; return true; }
+  if (line.includes('"type":"attachment"')) {
+    if (/"type":"hook_(success|non_blocking_error|blocking_error)"/.test(line)) { const a = parse(line)?.attachment; if (a) hook(tb, a.hookName || 'Hook', a.durationMs, a.type === 'hook_success' && !a.exitCode); }
+    else if (line.includes('"skill_listing"')) { const a = parse(line)?.attachment; if (a?.names) tb.listing = a.names; }
+    else if (line.includes('"deferred_tools_delta"')) { const a = parse(line)?.attachment; for (const n of a?.addedNames || []) { const m = /^mcp__(.+?)__(.*)$/.exec(n); if (m) (tb.servers[m[1]] ||= []).push(m[2]); } }
+    return true;
+  }
+  if (line.includes('"stop_hook_summary"')) {
+    const d = parse(line), hs = d?.hookInfos || [], failed = (d?.hookErrors || []).length > 0;
+    for (const h of hs) hook(tb, stopName(h.command), h.durationMs, !failed ? true : hs.length === 1 ? false : null);
+    return true;
+  }
+  // Your slash commands: a listed skill you typed is a skill you used.
+  if (line.includes('<command-name>')) { const n = /<command-name>\\?\/?([^<\s\\]+)/.exec(line)?.[1]; if (n) tb.slash[skillKey(n)] = (tb.slash[skillKey(n)] || 0) + 1; }
+  if (tb.pend.size && line.includes('"tool_result"')) {
+    const id = /"tool_use_id":"([^"]+)"/.exec(line)?.[1], call = id && tb.pend.get(id);
+    if (call) {
+      const d = parse(line), b = (d?.message?.content || []).find(x => x?.tool_use_id === id), [, server, tool] = /^mcp__(.+?)__(.*)$/.exec(call.n);
+      const s = tb.mcp[server] ||= { calls: 0, errors: 0, fromCall: [], fromStart: [], tools: {} };
+      s.calls++; s.tools[tool] = (s.tools[tool] || 0) + 1; if (b?.is_error) s.errors++;
+      s.fromCall.push(Math.max(0, tsOf(line) - call.t));
+      if (tb.go.has(id)) { s.fromStart.push(Math.max(0, tsOf(line) - tb.go.get(id))); tb.go.delete(id); }
+      tb.pend.delete(id);
+    }
+  }
+  return false;
+}
+// Helpers use skills and MCP servers too: read their transcripts for that alone.
+function toolboxHelpers(s) {
+  const dir = path.join(s.file.slice(0, -6), 'subagents');
+  let list = [];
+  try { list = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')); } catch { return; }
+  for (const f of list) {
+    let text; try { text = fs.readFileSync(path.join(dir, f), 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      if (toolboxLine(s.tb, line)) continue;
+      if (line.includes('"type":"assistant"') && (line.includes('"name":"mcp__') || line.includes('"name":"Skill"'))) {
+        const d = parse(line), t = d?.timestamp ? Date.parse(d.timestamp) : 0;
+        for (const b of d?.message?.content || []) if (b.type === 'tool_use') toolUse(s.tb, b, t);
+      }
+    }
+  }
+}
 const rel = (cwd, f) => { const r = cwd && path.relative(cwd, f); return r && !r.startsWith('..') && !path.isAbsolute(r) ? r : path.basename(f); };
 
 // The part of a shell command that says what it is: "npm test", "git push", "python3 build.py".
@@ -42,10 +110,11 @@ function cmdKey(c) {
 // One session, boiled down to its runs (one per prompt you sent) and its failed shell commands.
 function readSession(file) {
   let text; try { text = fs.readFileSync(file, 'utf8'); } catch { return null; }
-  const s = { file, sid: path.basename(file, '.jsonl'), cwd: '', title: '', runs: [], fails: [] };
+  const s = { file, sid: path.basename(file, '.jsonl'), cwd: '', title: '', runs: [], fails: [], tb: newToolbox() };
   const pending = new Map();
   let run = null, lastText = '';
   for (const line of text.split('\n')) {
+    if (toolboxLine(s.tb, line)) continue;
     const isUser = line.includes('"type":"user"'), isAsst = line.includes('"type":"assistant"');
     const isTitle = line.includes('"ai-title"') || line.includes('"custom-title"');
     if (!isUser && !isAsst && !isTitle) continue;
@@ -67,6 +136,7 @@ function readSession(file) {
       if (run && t > run.t1) { if (t - run.t1 < 600e3) run.busy += t - run.t1; run.t1 = t; }
       for (const b of Array.isArray(c) ? c : []) {
         if (b.type === 'text' && b.text?.trim()) lastText = b.text.trim().slice(0, 400);
+        if (b.type === 'tool_use') toolUse(s.tb, b, t);
         if (b.type !== 'tool_use' || !run) continue;
         const i = b.input || {};
         run.actions++;
@@ -78,6 +148,7 @@ function readSession(file) {
   }
   if (!s.title && s.runs[0]) s.title = oneLine(s.runs[0].prompt, 80);
   helperReads(s);
+  toolboxHelpers(s);
   return s;
 }
 
@@ -212,6 +283,37 @@ function analyze(sessions, mdTime = claudeMdTime) {
   };
 }
 
+// Across sessions: what you use, how it behaves, what you installed and never use, and what it all cost.
+function toolbox(sessions) {
+  const skills = {}, mcp = {}, hooks = {}, projects = {}, costly = [], servers = {}, slash = {};
+  let listing = null, listingT = 0;
+  for (const s of sessions) {
+    const tb = s.tb, name = path.basename(s.cwd), last = s.runs[s.runs.length - 1]?.t1 || 0;
+    for (const [k, v] of Object.entries(tb.skills)) { const x = skills[k] ||= { name: v.name, calls: 0, sessions: 0, projects: new Set() }; x.calls += v.calls; x.sessions++; x.projects.add(name); }
+    for (const [k, n] of Object.entries(tb.slash)) slash[k] = (slash[k] || 0) + n;
+    for (const [k, v] of Object.entries(tb.mcp)) {
+      const x = mcp[k] ||= { server: k, calls: 0, errors: 0, fromCall: [], fromStart: [], tools: {}, sessions: 0 };
+      x.calls += v.calls; x.errors += v.errors; x.fromCall.push(...v.fromCall); x.fromStart.push(...v.fromStart); x.sessions++;
+      for (const [t, n] of Object.entries(v.tools)) x.tools[t] = (x.tools[t] || 0) + n;
+    }
+    for (const [k, v] of Object.entries(tb.hooks)) { const x = hooks[k] ||= { name: k, runs: 0, failed: 0, unknown: 0, ms: [] }; x.runs += v.runs; x.failed += v.failed; x.unknown += v.unknown; x.ms.push(...v.ms); }
+    for (const [k, tools] of Object.entries(tb.servers)) servers[k] = tools;
+    if (tb.listing && last > listingT) { listing = tb.listing; listingT = last; }
+    const usd = Object.values(tb.procs).reduce((n, x) => n + x, 0);
+    if (usd) { const p = projects[s.cwd] ||= { cwd: s.cwd, name, usd: 0, sessions: 0 }; p.usd += usd; p.sessions++; costly.push({ sid: 'c:' + s.sid, title: s.title, name, usd, t: s.runs[0]?.t0 || 0 }); }
+  }
+  return {
+    cost: { total: costly.reduce((n, x) => n + x.usd, 0), sessions: costly.length, projects: Object.values(projects).sort((a, b) => b.usd - a.usd), top: costly.sort((a, b) => b.usd - a.usd).slice(0, 8) },
+    skills: Object.values(skills).map(x => ({ ...x, projects: [...x.projects] })).sort((a, b) => b.calls - a.calls),
+    // Listed skills that no agent called and that you never typed as a slash command, in the sessions read.
+    unusedSkills: (listing || []).filter(n => !skills[skillKey(n)] && !slash[skillKey(n)]),
+    // Timed from each call's start when every start is recorded (recent Claude Code), else from the call.
+    mcp: Object.values(mcp).map(x => { const started = x.fromStart.length && x.fromStart.length === x.fromCall.length;
+      return { server: x.server, label: serverLabel(x.server, Object.keys(x.tools)), calls: x.calls, errors: x.errors, sessions: x.sessions, medianMs: median(started ? x.fromStart : x.fromCall), timedFrom: started ? 'start' : 'call' }; }).sort((a, b) => b.calls - a.calls),
+    unusedServers: Object.entries(servers).filter(([k]) => !mcp[k]).map(([k, tools]) => serverLabel(k, tools)).sort(),
+    hooks: Object.values(hooks).map(h => ({ name: h.name, runs: h.runs, failed: h.failed, failedUnknown: h.unknown, medianMs: median(h.ms), maxMs: Math.max(0, ...h.ms), totalMs: h.ms.reduce((n, x) => n + x, 0) })).sort((a, b) => b.totalMs - a.totalMs),
+  };
+}
 function scan({ root, days = 60 }) {
   const start = Date.now(), since = start - days * 86400e3, sessions = [];
   // Throwaway sessions in temporary folders (scripts, tests) say nothing about how you work.
@@ -230,6 +332,7 @@ function scan({ root, days = 60 }) {
     }
   }
   const res = analyze(sessions);
+  res.toolbox = toolbox(sessions);
   res.days = days; res.at = Date.now(); res.ms = res.at - start;
   res.scanned = { sessions: sessions.length, runs: sessions.reduce((n, s) => n + s.runs.length, 0), hours: +(sessions.reduce((n, s) => n + s.runs.reduce((m, r) => m + r.busy, 0), 0) / 3600e3).toFixed(1) };
   res.files = Object.fromEntries(sessions.map(s => ['c:' + s.sid, s.file]));
@@ -237,4 +340,4 @@ function scan({ root, days = 60 }) {
 }
 
 if (!isMainThread && workerData?.root) parentPort.postMessage(scan(workerData));
-module.exports = { scan, analyze, readSession, cmdKey, isScan, isCorrection };
+module.exports = { scan, analyze, readSession, cmdKey, isScan, isCorrection, toolbox, serverLabel, stopName };
