@@ -16,8 +16,6 @@ const shortModel = m => { const x = /claude-(\w+)-(\d+)-(\d+)/.exec(m || ''); re
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const cut = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n) + '…' : s; };
 const plain = s => String(s || '').replace(/\*\*|__|`/g, '').replace(/^\s*(#+|[-*]|\d+\.)\s+/gm, '');
-// Claude Code prefixes a helper's task with its working directory, and pastes come wrapped in tags.
-const task = s => String(s || '').replace(/^Working directory:[^\n]*\n+/, '').replace(/<\/?pasted_content[^>]*>/g, '').trim();
 const host = s => { try { return new URL(s).hostname; } catch { return cut(s, 40); } };
 const STATUS_WORD = { working: 'Working', idle: 'Finished', done: 'Done', error: 'Failed', waiting: 'Needs you', stalled: 'Went quiet' };
 const ORIGIN = { cli: 'Started in a terminal', 'claude-desktop': 'Started in the Claude app', 'sdk-cli': 'Started by a script', 't3-code': 'Started in T3 Code', 'claude-vscode': 'Started in VS Code' };
@@ -77,6 +75,7 @@ function display(a) {
   const L = leadOf(a);
   if (a === L && a.term?.status === 'waiting') return 'waiting';
   if (a.status !== 'working') return a.status;
+  if (a.engine === 'opencode') return 'working';
   if (ended(a)) return 'stalled';
   if (Date.now() - a.lastTs < 10 * 60e3) return 'working';
   // Quiet for 10 min: Claude Code's own status says whether it still works; without it, it was probably closed.
@@ -92,7 +91,6 @@ const teamOf = a => { const out = []; const walk = x => (S.kids.get(x.id) || [])
 const isTop = a => a.kind === 'session' && (!a.parentId || !S.agents.has(a.parentId));
 const PC = ['#7FA2E8', '#E08FB3', '#8CCB7E', '#66C6DB', '#E39A7B', '#C9B2F5', '#9AB0C9'];
 const projColor = cwd => { let h = 0; for (const c of cwd || '') h = (h * 31 + c.charCodeAt(0)) | 0; return PC[Math.abs(h) % PC.length]; };
-const isRunStart = e => e.k === 'user' && !/^\s*(<(task-notification|agent-message|system-reminder)|\[SYSTEM NOTIFICATION)/.test(e.s);
 
 // ---------- plain language ----------
 function describe(n, s, desc) {
@@ -130,6 +128,7 @@ function nowText(a) {
 }
 function sentence(a) {
   const st = display(a);
+  if (a.engine === 'opencode' && (st === 'waiting' || st === 'stalled')) return a.activity;
   // A prompt in its terminal (a permission request, for one): the transcript shows the step it wants to take.
   if (st === 'waiting' && a.status !== 'waiting') return a.status === 'working' && /^(?!(Agent|Task): )[^:\s]+: /.test(a.activity || '') ? `Waiting for your OK in its terminal. Next step: ${nowText(a)}` : 'Waiting for you in its terminal';
   const busy = st === 'idle' || st === 'done' || /^(Agent|Task): /.test(a.activity || '') ? busyHelpers(a) : 0;
@@ -142,7 +141,7 @@ function sentence(a) {
   if (a.kind === 'subagent') return a.lastText ? `Done: ${cut(plain(a.lastText), 200)}` : 'Done';
   return a.lastText ? `Answered: ${cut(plain(a.lastText), 200)}` : 'No answer yet';
 }
-const origin = a => a.kind === 'subagent' ? 'Started by its lead agent' : ORIGIN[a.origin] || (a.engine === 'codex' ? 'Codex session' : 'Started outside a terminal');
+const origin = a => a.kind === 'subagent' ? 'Started by its lead agent' : ORIGIN[a.origin] || (a.engine === 'codex' ? 'Codex session' : a.engine === 'opencode' ? 'OpenCode session' : 'Started outside a terminal');
 function fmt(s) {
   return String(s).split('```').map((p, i) => i % 2 ? `<pre>${esc(p.replace(/^[\w-]*\n/, ''))}</pre>`
     : esc(p).replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')).join('');
@@ -255,6 +254,11 @@ function connect() {
 }
 const inTree = id => { let x = S.agents.get(id); for (let i = 0; x && i < 8; i++) { if (x.id === S.sel) return true; x = S.agents.get(x.parentId); } return false; };
 function apply(op) {
+  if ((op.op === 'snap' || op.op === 'provider') && S.openCode !== op.openCode) {
+    S.openCode = op.openCode;
+    S.pat = null;
+    if (S.view === 'patterns') loadPatterns(false);
+  }
   if (op.op === 'snap') {
     S.agents = new Map(op.agents.map(a => [a.id, a]));
     S.events = new Map(Object.entries(op.events));
@@ -270,14 +274,15 @@ function apply(op) {
     soon('side', 'top', 'home');
     if (S.sel && inTree(op.a.id)) soon('canvas', 'panel', 'runs');
   } else if (op.op === 'ev') {
-    const list = S.events.get(op.id) || [];
+    const previous = S.events.get(op.id) || [];
+    const list = op.replace ? [] : previous;
     list.push(...op.evs);
     if (list.length > 400) list.splice(0, list.length - 400);
     S.events.set(op.id, list);
     if (S.sel && inTree(op.id)) {
       soon('canvas', 'panel');
       // A new prompt is a new run: refresh the history behind the timeline.
-      if (op.id === S.sel && op.evs.some(isRunStart)) { clearTimeout(S.histT); S.histT = setTimeout(() => loadHistory(S.sel), 1500); }
+      if (op.id === S.sel && op.evs.some(e => isRunStart(e) && (!op.replace || e.t > (previous.at(-1)?.t || 0)))) { clearTimeout(S.histT); S.histT = setTimeout(() => loadHistory(S.sel), 1500); }
     }
   }
 }
@@ -306,36 +311,18 @@ async function loadFull(id) {
 
 // ---------- runs: every prompt you sent, from the session's full history ----------
 async function loadHistory(sid) {
-  const keep = S.hist?.sid === sid ? S.hist : null;
-  S.hist = { sid, loading: true, runs: keep?.runs || [], agents: keep?.agents || new Map(), events: keep?.events || new Map() };
+  const pending = readHistory(S, sid, getJSON);
   invalidate('runs');
-  try {
-    const h = await getJSON(`/api/history/${encodeURIComponent(sid)}`);
-    if (S.sel !== sid) return;
-    const agents = new Map(h.agents.map(a => [a.id, a])), events = new Map(Object.entries(h.events));
-    S.hist = { sid, loading: false, at: Date.now(), agents, events, runs: runsOf(sid, agents, events) };
-    if (S.wantRun) {
-      const t = S.wantRun, runs = S.hist.runs;
-      let i = runs.length - 1;
-      while (i > 0 && runs[i].t0 > t) i--;
-      S.wantRun = null;
-      if (runs[i]) { openRun(i); S.replay.t = clamp(t - 1500, runs[i].t0, runs[i].t1); }
-    }
-  } catch (e) { S.hist.loading = false; S.hist.error = e.message; }
+  const history = await pending;
+  if (!history || S.hist !== history) return;
+  if (S.wantRun && !history.error) {
+    const t = S.wantRun, runs = history.runs;
+    let i = runs.length - 1;
+    while (i > 0 && runs[i].t0 > t) i--;
+    S.wantRun = null;
+    if (runs[i]) { openRun(i); S.replay.t = clamp(t - 1500, runs[i].t0, runs[i].t1); }
+  }
   invalidate('runs', 'canvas');
-}
-function runsOf(sid, agents, events) {
-  const lead = events.get(sid) || [];
-  const starts = lead.filter(isRunStart);
-  const helpers = [...agents.values()].filter(a => a.id !== sid).map(a => ({ a, evs: events.get(a.id) || [] })).filter(h => h.evs.length);
-  return starts.map((u, i) => {
-    const next = starts[i + 1]?.t ?? Infinity;
-    const mine = lead.filter(e => e.t >= u.t && e.t < next);
-    const team = helpers.filter(h => h.evs[0].t >= u.t && h.evs[0].t < next);
-    const t1 = Math.max(u.t + 1000, ...mine.map(e => e.t), ...team.map(h => h.evs[h.evs.length - 1].t));
-    const actions = mine.filter(e => e.k === 'tool').length + team.reduce((n, h) => n + h.evs.filter(e => e.k === 'tool').length, 0);
-    return { i, t0: u.t, t1, prompt: task(u.s), actions, helpers: team.length, team: team.map(h => h.a.id) };
-  });
 }
 function renderRuns() {
   dirty.runs = false;
@@ -343,7 +330,9 @@ function renderRuns() {
   const a = S.agents.get(S.sel);
   const live = `<button class="rchip live${S.run == null ? ' sel' : ''}" data-run="live" title="What is happening now"><span class="lamp" data-status="${a ? effective(a) : ''}"></span><b>Live</b></button>`;
   let html = `<span class="label">Runs</span>`;
+  if (H?.warning) html += `<span class="label">${esc(H.warning)}</span>`;
   if (!H || (H.loading && !H.runs.length)) html += '<span class="label">Loading the history…</span>';
+  else if (H.error) html += `<span class="label">${esc(H.error)}</span>`;
   else if (!H.runs.length) html += '<span class="label">No runs yet</span>';
   else html += H.runs.map(r => `<button class="rchip${S.run === r.i ? ' sel' : ''}" data-run="${r.i}" title="${esc(cut(r.prompt, 300))}"><b><span>${clock(r.t0)}</span><span>${r.i === H.runs.length - 1 && a && effective(a) === 'working' ? 'running now' : dur(r.t1 - r.t0)}</span>${r.helpers ? `<span>${plural(r.helpers, 'helper')}</span>` : ''}</b><span>${esc(cut(r.prompt, 60) || 'Run')}</span></button>`).join('');
   html += live;
@@ -390,10 +379,9 @@ function renderPlayer() {
 }
 // Little ticks above the scrubber: one per action, so you can see where the busy moments are.
 function renderMarks(r) {
-  const H = S.hist, span = Math.max(1, r.t1 - r.t0), out = [];
+  const span = Math.max(1, r.t1 - r.t0), out = [];
   const add = (evs, cls) => { for (const e of evs) if ((e.k === 'tool' || e.k === 'user') && e.t >= r.t0 && e.t <= r.t1) out.push(`<i class="${e.k === 'user' ? 'u' : cls}" style="left:${((e.t - r.t0) / span * 100).toFixed(2)}%"></i>`); };
-  add(H.events.get(S.sel) || [], '');
-  for (const id of r.team) add(H.events.get(id) || [], 'h');
+  for (const [id, steps] of r.steps) add(steps, id === S.sel ? '' : 'h');
   $('#marks').innerHTML = out.slice(0, 1500).join('');
 }
 $('#rpScrub').addEventListener('input', e => { const R = S.replay; if (!R) return; R.playing = false; R.t = R.t0 + (+e.target.value / 1000) * (R.t1 - R.t0); renderPlayer(); invalidate('canvas', 'panel'); });
@@ -444,7 +432,8 @@ function renderSide() {
   for (const a of shown) { if (needs.includes(a)) continue; const k = a.cwd || ''; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(a); }
   const row = a => {
     const st = effective(a), team = teamOf(a).length;
-    const sub = st === 'working' || st === 'waiting' ? cut(sentence(a), 60) : team ? `Team of ${team + 1} agents` : '';
+    const detail = st === 'working' || st === 'waiting' ? cut(sentence(a), 60) : team ? `Team of ${team + 1} agents` : '';
+    const sub = [a.engine === 'opencode' && 'OpenCode', detail].filter(Boolean).join(' · ');
     return `<button class="srow${S.sel === a.id ? ' sel' : ''}" data-open="${esc(a.id)}" data-status="${st}" aria-label="${esc(`${title(a)}, ${STATUS_WORD[st] || st}`)}"><span class="lamp"></span><span><span class="s-title">${esc(title(a))}</span>${sub ? `<span class="s-sub">${esc(sub)}</span>` : ''}</span><time>${agoShort(a.lastTs)}</time></button>`;
   };
   let html = '';
@@ -469,7 +458,7 @@ function renderHome() {
   const needs = tops.filter(a => effective(a) === 'waiting'), working = tops.filter(a => effective(a) === 'working');
   const recent = tops.filter(a => !needs.includes(a) && !working.includes(a) && Date.now() - a.lastTs < 3 * 3600e3).sort((x, y) => y.lastTs - x.lastTs).slice(0, 9);
   const tile = a => { const st = effective(a), team = teamOf(a).length; return `<button class="tile" data-open="${esc(a.id)}" data-status="${st}"><h3><span class="lamp" data-status="${st}"></span>${esc(cut(title(a), 60))}</h3><p>${esc(cut(sentence(a), 140))}</p><span class="meta">${esc(base(a.cwd))}${team ? `, team of ${team + 1}` : ''}, ${ago(a.lastTs)}</span></button>`; };
-  const html = `<h1>Your agents</h1><p>Every Claude Code and Codex session on this computer, live. Pick one to see its agents as a graph: who started whom, and what each is doing right now. Every prompt you send becomes a run you can replay.</p>
+  const html = `<h1>Your agents</h1><p>Claude Code, Codex and OpenCode sessions on this computer, live. Pick one to see its agents as a graph: who started whom, and what each is doing right now. Every prompt you send becomes a run you can replay.</p>
     ${needs.length ? `<h2 class="needs">Needs you</h2><div class="tiles">${needs.map(tile).join('')}</div>` : ''}
     <h2 class="working">Working now</h2>${working.length ? `<div class="tiles">${working.map(tile).join('')}</div>` : '<p class="calm">No agent is working right now.</p>'}
     ${recent.length ? `<h2>Recently</h2><div class="tiles">${recent.map(tile).join('')}</div>` : ''}`;
@@ -485,10 +474,11 @@ function showPatterns() {
   $('#patterns').scrollTop = 0;
 }
 async function loadPatterns(fresh) {
-  S.pat = { loading: true, data: S.pat?.data };
+  const request = S.pat = { loading: true, data: S.pat?.data };
   invalidate('patterns', 'top');
-  try { S.pat = { data: await getJSON(`/api/patterns${fresh ? '?fresh=1' : ''}`) }; }
-  catch (e) { S.pat = { error: e.message, data: S.pat.data }; }
+  try { request.data = await getJSON(`/api/patterns${fresh ? '?fresh=1' : ''}`); }
+  catch (e) { request.error = e.message; }
+  request.loading = false;
   invalidate('patterns', 'top');
 }
 // Opens the session behind a piece of evidence and replays the run where it happened.
@@ -497,8 +487,7 @@ async function goEvidence(sid, t) {
     try { const a = await getJSON(`/api/session/${encodeURIComponent(sid)}`); S.agents.set(a.id, a); }
     catch (e) { S.pat = { ...S.pat, error: e.message }; return invalidate('patterns'); }
   }
-  S.wantRun = t;
-  open(sid);
+  open(sid, null, t);
 }
 async function copyCorrections(btn) {
   const c = S.pat?.data?.corrections.find(x => x.cwd === btn.dataset.key);
@@ -509,10 +498,10 @@ async function copyCorrections(btn) {
 }
 function failFix(err) {
   const m = /command not found: (\S+)/.exec(err);
-  if (/no matches found/.test(err)) return 'Your shell is zsh, where a glob that matches nothing is an error. One line in CLAUDE.md fixes it: "Quote globs in shell commands."';
-  if (m) return `<code>${esc(m[1])}</code> isn't installed on this computer. Tell the agents what to use instead, in CLAUDE.md.`;
-  if (/No module named/.test(err)) return 'A Python package is missing from the environment the agents use. Say in CLAUDE.md how to activate the right one.';
-  return 'The agents lack one fact here: the folder, the tool or the flag. Write it once in CLAUDE.md and every session gets it.';
+  if (/no matches found/.test(err)) return 'Your shell is zsh, where a glob that matches nothing is an error. Add “Quote globs in shell commands” to the project instructions.';
+  if (m) return `<code>${esc(m[1])}</code> isn't installed on this computer. Tell the agents what to use instead in the project instructions.`;
+  if (/No module named/.test(err)) return 'A Python package is missing from the environment the agents use. Document how to activate the right one.';
+  return 'The agents lack one fact here: the folder, the tool or the flag. Add it to the project instructions.';
 }
 function renderPatterns() {
   dirty.patterns = false;
@@ -528,26 +517,26 @@ function renderPatterns() {
   const fix = html => `<p class="pt-fix"><b>What to do</b><span>${html}</span></p>`;
   let html = `<header class="pt-head"><div><h1>Patterns</h1><p>What your agents keep redoing from one session to the next. Every line below is evidence: click it to replay that moment. Patchbay only reads, so the fixes are yours to make.</p></div>
     <button data-act="patterns-refresh"${P.loading ? ' disabled' : ''}>${P.loading ? 'Reading…' : 'Read again'}</button></header>`;
-  if (P.error) html += `<p class="pt-error">${esc(P.error)}</p>`;
+  if (P.error || d?.warning) html += `<p class="pt-error">${esc(P.error || d.warning)}</p>`;
   if (!d) {
-    html += P.loading ? '<p class="pt-wait"><span class="lamp" data-status="working"></span>Reading your sessions of the last 60 days. This takes a few seconds.</p>' : '';
+    html += P.loading ? '<p class="pt-wait"><span class="lamp" data-status="working"></span>Reading your sessions…</p>' : '';
   } else {
     html += `<p class="pt-scope">${plural(d.scanned.sessions, 'session')}, ${plural(d.scanned.runs, 'run')} and about ${Math.round(d.scanned.hours)} h of agent work in the last ${d.days} days. Read ${ago(d.at)}, in ${(d.ms / 1000).toFixed(1)} s. Sessions in temporary folders (scripts, tests) are left out.</p>`;
     const relearn = d.relearn.map(p => {
-      const md = p.claudeMd, cmp = p.before?.n >= 2 && p.after?.n >= 2 && Math.max(p.before.avg, p.after.avg) >= 5;
+      const md = p.instructionsMtime, cmp = p.before?.n >= 2 && p.after?.n >= 2 && Math.max(p.before.avg, p.after.avg) >= 5;
       const ev = [...p.scans.map(e => ({ ...e, d: `${e.min} min, ${plural(e.actions, 'action')}` })), ...p.explores.map(e => ({ ...e, d: `${e.reads} reads and searches` }))].sort((a, b) => b.t - a.t);
       return art(p.cwd, `Your agents re-learned ${esc(p.name)} in ${plural(p.sessions, 'session')}`,
         facts([p.scans.length && `You asked for a scan of the project ${plural(p.scans.length, 'time')}: <b>${p.minutes} min</b> of agent work and ${plural(p.actions, 'action')}.`,
           p.explores.length && `${plural(p.explores.length, 'session')} opened with 10 or more reads and searches.`,
-          md ? `Its CLAUDE.md last changed on ${day(md)}${p.scansAfter ? `, and you still asked for ${plural(p.scansAfter, 'scan')} after that` : ''}.` : 'This project has no CLAUDE.md, so every session starts from zero.',
+          md ? `Project instructions last changed on ${day(md)}${p.scansAfter ? `, and you still asked for ${plural(p.scansAfter, 'scan')} after that` : ''}.` : 'No project instructions found.',
           cmp && `Reads and searches in a session's first run: ${p.before.avg} on average before that change, ${p.after.avg} after (${p.before.n} and ${p.after.n} sessions). An indication, not proof: sessions differ.`])
         + (p.files.length ? `<div class="pt-files"><span>Read again in ${p.files[p.files.length - 1][1]}+ sessions</span>${p.files.map(([f, n]) => `<code title="Read in ${n} sessions">${esc(f)}</code>`).join('')}</div>` : '')
-        + fix(!md ? 'Run <code>/init</code> once in this project, then add what the agents kept looking up.' : p.scansAfter ? 'Its CLAUDE.md is missing what the agents look for. Add what they kept reading and what each part is for.' : 'Check that its CLAUDE.md covers what the agents keep looking up.')
+        + fix('Document the files agents keep reading and what each part is for in CLAUDE.md or AGENTS.md.')
         + evList('r:' + p.cwd, ev, e => e.d));
     });
     const corr = d.corrections.map(c => art(c.cwd, `You corrected the agents ${plural(c.total, 'time')} in ${esc(c.name)}`,
       facts([`That's ${c.total} of your ${c.followups} follow-up prompts in this project (${Math.round(c.total / c.followups * 100)}%). Each one is something the first prompt didn't say.`])
-      + fix(`Read them together: the ones that come back are rules. Put them in this project's CLAUDE.md, or say them in your first prompt. <button class="ghost pt-copy" data-act="pt-copy" data-key="${esc(c.cwd)}">Copy them as a list</button>`)
+      + fix(`Read them together: the ones that come back are rules. Put them in the project instructions, or say them in your first prompt. <button class="ghost pt-copy" data-act="pt-copy" data-key="${esc(c.cwd)}">Copy them as a list</button>`)
       + evList('c:' + c.cwd, c.items, e => e.prev ? `It had just said: ${plain(e.prev)}` : '', 4)));
     const fails = d.failures.map(f => art(f.cwd, `The same error came back in ${plural(f.sessions, 'session')} of ${esc(f.name)}`,
       `<pre class="pt-err">${esc(f.error)}</pre>` + facts([`${plural(f.times, 'failed command')}, from ${f.cmds.map(c => `<code>${esc(c)}</code>`).join(', ')}.`])
@@ -556,7 +545,7 @@ function renderPatterns() {
       `<blockquote>${esc(p.text)}</blockquote>` + facts([`In ${p.projects.map(esc).join(', ')}.`])
       + fix('Make it a skill or a slash command: one word, always the same, and it can carry what you usually add afterwards.') + evList('p:' + p.text, p.items, () => '')));
     const sec = (title, why, arts) => arts.length ? `<section class="pt-sec"><h2>${title}<span class="n">${arts.length}</span></h2><p class="pt-why">${why}</p>${arts.join('')}</section>` : '';
-    html += sec('Re-learning the project', 'Every new session starts from zero. When agents explore the same project again and again, what they look up belongs in its CLAUDE.md.', relearn)
+    html += sec('Re-learning the project', 'When agents explore the same project again and again, what they look up belongs in the project instructions.', relearn)
       + sec('What you keep correcting', 'A follow-up that sets the agent straight. Matched on how it starts ("no", "actually", "instead"…), so some may be false: judge them by reading.', corr)
       + sec('Errors that keep coming back', 'The same error in several sessions usually means the agents lack one fact about this computer or project.', fails)
       + sec('Prompts you keep sending', 'Long requests you type again and again.', prm);
@@ -614,17 +603,16 @@ function graph(a) {
   const R = S.replay, r = R && S.hist?.runs[S.run], H = S.hist;
   const nodes = [], edges = [];
   if (r) {
-    const evs = id => (H.events.get(id) || []).filter(e => e.t >= r.t0 && e.t <= r.t1);
     const you = { key: 'you', kind: 'you', depth: -1, children: [], text: r.prompt, t: r.t0 };
     nodes.push(you);
-    const leadEvs = evs(a.id);
+    const leadEvs = r.steps.get(a.id);
     const lead = { key: `a:${a.id}`, kind: 'agent', lead: true, depth: 0, children: [], vm: replayVM(H.agents.get(a.id) || a, leadEvs, R.t, r.t0, r.t1, true) };
     nodes.push(lead);
     edges.push({ from: 'you', to: lead.key, cls: lead.vm.status === 'working' ? 'flow' : 'done' });
     attachTools(nodes, edges, lead, leadEvs, R.t, lead.vm.status === 'working', R.t, 1200 * R.speed);
     const procsAt = (evs, owner) => attachProcs(nodes, edges, owner, procsOf(evs, R.t, 1500 * R.speed).filter(p => p.t0 >= r.t0 || p.status === 'running'), R.t, 1500 * R.speed, owner.vm.status === 'working');
     const byId = new Map([[a.id, lead]]);
-    const team = r.team.map(id => ({ id, info: H.agents.get(id), evs: H.events.get(id) || [] })).filter(h => h.evs.length && h.evs[0].t <= R.t);
+    const team = r.team.map(id => ({ id, info: H.agents.get(id), evs: r.steps.get(id) })).filter(h => h.evs[0].t <= R.t);
     for (let pass = 0; pass < 5; pass++) for (const h of team) {
       if (byId.has(h.id)) continue;
       // Wait a pass for a parent that appears later in the list; a parent outside this run means the lead.
@@ -657,9 +645,9 @@ function graph(a) {
       edges.push({ from: node.key, to: child.key, label: title(k), cls: st === 'working' ? 'flow' : back ? 'back' : 'done' });
     }
     const now = Date.now(), t0 = (x.kind === 'subagent' ? evs : turnOf(evs))[0]?.t ?? 0;
-    // At a prompt in its terminal, the pending shell call has not started: it waits for your OK, not on a process.
-    // shortcut: the prompt is per session, so another agent's running shell command hides too while it is up.
-    const held = leadOf(x)?.term?.status === 'waiting';
+    // A pending shell call may be waiting for approval before it starts.
+    // shortcut: Claude reports prompts per session; show concurrent shells when per-call status is available.
+    const held = leadOf(x)?.term?.status === 'waiting' || x.status === 'waiting';
     const procs = procsOf(evs, now, 4000).filter(p => (p.status === 'running' || p.t0 >= t0) && !(held && !p.bg && p.status === 'running'));
     // Started before the events we hold: the agent's own list of what still runs in the background.
     for (const b of Object.values(x.background || {})) if (!procs.some(p => p.id === b.id)) procs.push({ id: b.id, bg: true, monitor: b.n === 'Monitor', title: b.s, cmd: b.d || b.s, t0: b.t, t1: null, status: 'running', summary: '', events: [] });
@@ -855,7 +843,7 @@ function panelInfo() {
   }
   const id = S.node.slice(2);
   if (r) {
-    const info = S.hist.agents.get(id) || S.agents.get(id) || { id }, evs = (S.hist.events.get(id) || []).filter(e => e.t >= r.t0 && e.t <= r.t1);
+    const info = S.hist.agents.get(id) || S.agents.get(id) || { id }, evs = r.steps.get(id) || [];
     const asked = evs.find(e => e.k === 'user'), answer = [...evs].reverse().find(e => e.k === 'text' && e.t <= R.t);
     const shown = evs.filter(e => e.t <= R.t).length;
     return { title: title(info), body: `<p class="help">${id === S.sel ? 'Lead agent' : 'Helper'} in the run of ${clock(r.t0)}. At this point of the replay it has taken ${plural(evs.filter(e => e.k === 'tool' && e.t <= R.t).length, 'action')}.</p>
@@ -896,7 +884,9 @@ function renderPanel() {
 $('#panel').addEventListener('toggle', e => { const d = e.target; if (d.classList?.contains('step')) d.open ? S.openItems.add(d.dataset.tid) : S.openItems.delete(d.dataset.tid); }, true);
 
 // ---------- navigation, clicks, keys ----------
-function open(id, view = null) {
+function open(id, view = null, wantRun = null) {
+  clearTimeout(S.histT);
+  S.wantRun = wantRun;
   S.sel = id || null;
   S.view = id ? null : view;
   if (id) localStorage.sel = id; else localStorage.removeItem('sel');

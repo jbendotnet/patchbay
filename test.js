@@ -58,6 +58,10 @@ parseCodex(x, { type: 'session_meta', timestamp: ts, payload: { id: 'c1', cwd: '
 parseCodex(x, { type: 'event_msg', timestamp: ts, payload: { type: 'user_message', message: 'List files' } });
 parseCodex(x, { type: 'response_item', timestamp: ts, payload: { type: 'function_call', name: 'shell', call_id: 'k1', arguments: '{"command":["ls","-la"]}' } });
 assert.equal(x.activity, 'shell: ls -la');
+const cmd = 'echo ' + 'a'.repeat(200);
+parseCodex(x, { type: 'response_item', timestamp: ts, payload: { type: 'function_call', name: 'exec_command', call_id: 'k2', arguments: JSON.stringify({ cmd }) } });
+assert.equal(x.events.at(-1).d, cmd);
+assert(x.activity.endsWith('…'));
 parseCodex(x, { type: 'event_msg', timestamp: ts, payload: { type: 'task_complete', last_agent_message: 'Here.' } });
 assert.equal(x.status, 'idle');
 
@@ -135,5 +139,210 @@ assert.equal(x.status, 'idle');
   fs.rmSync(regHome, { recursive: true });
 }
 
-console.log(`ok (${agents.size} agents parsed)`);
-process.exit(0);
+async function testOpenCode() {
+  const { events, buildAgent, parseOpenCode, readAgent, refreshPending, available, eventSession } = require('./opencode');
+  const { publishOpenCode, unavailableOpenCode, history, getPatterns, connectionChanged } = require('./server');
+  const { openCodeSession, analyze, scanOpenCode } = require('./patterns');
+  const { runsOf, readHistory } = require('./public/runs');
+
+  const user = { type: 'user', time: { created: 1 }, text: 'Scan this project' };
+  const session = { id: 'ses_a', parentID: 'ses_p', agent: 'general', title: 'Tests', location: { directory: '/project' }, time: { updated: 5 } };
+  const helper = buildAgent(session);
+  const fork = { ...session, id: 'fork', fork: {} };
+  const shell = { type: 'tool', id: 'call', name: 'shell', time: { created: 3, completed: 4 } };
+  const read = path => ({ type: 'tool', id: path, name: 'read', time: { created: 2 }, state: { status: 'running', input: { path } } });
+  const reply = content => ({ type: 'assistant', time: { created: 2, completed: 5 }, content });
+
+  // Paginated history: a shell description is for display; Patterns needs the command.
+  {
+    const call = { ...shell, state: { status: 'completed', input: { command: 'npm test', description: 'Run tests' },
+      metadata: { exit: 1 }, content: [{ type: 'text', text: 'Error: missing file' }] } };
+    const message = reply([{ type: 'reasoning', text: 'private' }, { type: 'text', text: 'Failed' }, call, read('/project/a.js')]);
+    const pages = [{ data: [message], cursor: { next: 'a+b' } }, { data: [user] }];
+    const evs = await events('ses_a', [], async path => {
+      if (pages.length === 1) assert(path.endsWith('cursor=a%2Bb'));
+      return pages.shift();
+    });
+    assert.deepEqual(evs.map(e => e.k), ['user', 'tool', 'tool', 'tres', 'text']);
+    assert.equal(evs[3].ok, false);
+    assert.equal(evs[3].id, evs[2].id);
+    assert.equal(evs[2].s, 'Run tests');
+    assert.equal(evs[2].d, 'npm test');
+    assert(parseOpenCode([{ ...user, text: 'x'.repeat(4001) }])[0].s.endsWith('…'));
+    assert.equal(helper.parentId, 'o:ses_p');
+    assert.equal(buildAgent(fork).kind, 'session');
+    const s = openCodeSession([session], evs);
+    assert.equal(s.runs[0].reads, 1);
+    assert.equal(s.fails[0].cmd, 'npm test');
+    assert.equal(analyze([s, { ...s, sid: 'ses_b' }], () => null).relearn[0].scans[0].sid, 'o:ses_a');
+  }
+
+  // Two paths with identical display summaries still count as different files.
+  {
+    const dir = 'a'.repeat(170) + '/';
+    const evs = parseOpenCode([user, reply(['a.js', 'b.js'].map(f => read('/project/' + dir + f)))]);
+    assert.equal(evs[1].s, evs[2].s);
+    assert.deepEqual([...openCodeSession([session], evs).runs[0].files], [dir + 'a.js', dir + 'b.js']);
+  }
+
+  // A background command starts in a tool call and ends in a synthetic message.
+  {
+    const message = reply([{ ...shell, state: { status: 'completed', input: { command: 'npm test', background: true }, metadata: { shellID: 'sh_1' } } }]);
+    const job = { id: 'sh_1', shellID: 'sh_1', sessionID: session.id, kind: 'shell', status: 'running', time: { started: 3 } };
+    const jobs = new Map(), live = parseOpenCode([message]);
+    assert.equal(eventSession({ type: 'experimental.job.updated', data: { info: job } }, jobs), session.id);
+    assert.equal(live.find(e => e.id === 'sh_1').bg, true);
+    assert.equal(buildAgent(session, live, true, '', jobs.values()).background.sh_1.id, 'sh_1');
+    const end = { type: 'synthetic', time: { created: 6 }, metadata: { shellID: 'sh_1', state: 'completed' } };
+    assert.equal(parseOpenCode([message, end]).at(-1).k, 'bgend');
+  }
+
+  // A resumed helper and its child appear only where they did work.
+  const lead = { ...session, id: 'ses_p', parentID: null }, child = { ...session, id: 'child', parentID: session.id };
+  {
+    const team = new Map([lead, session, child].map(s => ['o:' + s.id, buildAgent(s)]));
+    const history = new Map([
+      ['o:ses_p', [1, 10, 20].map(t => ({ k: 'user', t }))],
+      [helper.id, [2, 10, 12].map(t => ({ k: 'tool', t }))],
+      ['o:child', [{ k: 'tool', t: 13 }]],
+    ]);
+    const runs = runsOf('o:ses_p', team, history);
+    assert.deepEqual(runs.map(r => r.actions), [1, 3, 0]);
+    assert.deepEqual(runs[1].team, [helper.id, 'o:child']);
+    assert.deepEqual(runs[1].steps.get(helper.id).map(e => e.t), [10, 12]);
+  }
+
+  // A broken session leaves the other projects, nested helpers and independent forks intact.
+  {
+    const seen = [];
+    const { sessions, skipped } = await scanOpenCode(1, {
+      sessions: async () => [child, session, lead, fork, { ...lead, id: 'bad' }, { ...lead, id: 'tmp', location: { directory: '/tmp/x' } }],
+      events: async id => {
+        seen.push(id);
+        if (id === 'bad') throw Error('unreadable');
+        return parseOpenCode([user, reply([read('/project/a.js')])]);
+      },
+    });
+    assert.equal(skipped, 1);
+    assert(!seen.includes('tmp'));
+    assert.deepEqual(sessions.map(s => s.source.map(a => a.id)), [['ses_p', 'ses_a', 'child'], ['fork']]);
+    assert.equal(sessions[0].runs[0].reads, 3);
+  }
+
+  // Overlapping live windows and a reconnect count each tool once, even after it scrolls away.
+  {
+    const messages = Array.from({ length: 16 }, (_, i) => ({ type: 'shell', id: String(i), command: 'ls', time: { created: i + 2 } }));
+    const request = async path => ({ data: path.includes('type=user') ? [user] : messages.slice(-16).reverse() });
+    publishOpenCode(await readAgent(session, false, [], request));
+    const a = agents.get(helper.id);
+    assert.equal(a.tools, 16);
+    messages.push({ type: 'idle', time: { created: 18 } });
+    publishOpenCode(await readAgent(session, false, [], request));
+    assert.equal(a.tools, 16);
+    publishOpenCode(buildAgent(session), true);
+    publishOpenCode(await readAgent(session, false, [], request));
+    assert.equal(a.events.filter(e => e.k === 'tool').length, 15);
+    assert.equal(a.events[0].s, user.text);
+    assert.equal(a.tools, 16);
+  }
+
+  // Permission and question resolve; a failed idle refresh retries without another event.
+  {
+    const permission = [{}], form = [{ title: 'Which file?' }];
+    const request = async path => ({ data: path.endsWith('/permission') ? permission : path.endsWith('/form') ? form : [] });
+    const read = () => readAgent(session, true, [], request);
+    const waiting = await read();
+    assert.equal(waiting.status, 'waiting');
+    assert.equal(waiting.activity, 'Waiting for permission');
+    permission.pop();
+    assert.equal((await read()).activity, 'Which file?');
+    form.pop();
+    publishOpenCode(await read());
+    const a = agents.get(helper.id), pending = new Map([[session.id, 0]]);
+    assert.equal(a.status, 'working');
+    await refreshPending(pending, async () => { throw Error('offline'); }, unavailableOpenCode, 1);
+    assert.equal(a.status, 'stalled');
+    const recover = async () => publishOpenCode(await readAgent(session, false, [], request));
+    await refreshPending(pending, recover, unavailableOpenCode, 2);
+    assert.equal(a.status, 'stalled');
+    await refreshPending(pending, recover, unavailableOpenCode, 5001);
+    assert.equal(a.status, 'idle');
+    pending.set(session.id, 0);
+    await refreshPending(pending, async () => { throw { stderr: 'HTTP 404 Not Found', stdout: '{"_tag":"SessionNotFoundError"}' }; }, unavailableOpenCode);
+    assert.equal(pending.size, 0);
+    assert.match(a.activity, /deleted/);
+  }
+
+  // A deleted helper leaves a usable replay. Other failures must reach the caller.
+  {
+    const missing = { stderr: 'HTTP 404 Not Found', stdout: '{"_tag":"SessionNotFoundError"}' };
+    const id = buildAgent(lead).id;
+    publishOpenCode(buildAgent(lead));
+    publishOpenCode(buildAgent(session));
+    assert.equal(eventSession({ type: 'session.deleted', data: { sessionID: session.id } }), session.id);
+    const provider = { connected: true, history: async sid => {
+      if (sid === session.id) throw missing;
+      return [{ k: 'tool', child: 'older' }];
+    }, session: async () => { throw missing; } };
+    const replay = await history(id, provider);
+    assert.deepEqual(replay.agents.map(a => a.id), [id]);
+    assert.match(replay.warning, /deleted/);
+    await assert.rejects(history(helper.id, provider), e => e === missing);
+    await assert.rejects(history(id, { ...provider, history: async sid => {
+      if (sid === session.id) throw Error('offline');
+      return [];
+    } }), /offline/);
+  }
+
+  // Late responses cannot overwrite a newer replay or a different selection.
+  {
+    const state = { sel: helper.id }, data = { agents: [helper], events: { [helper.id]: [{ k: 'user', t: 1, s: 'new' }] } };
+    let fail, finish;
+    const old = readHistory(state, helper.id, () => new Promise(resolve => { finish = resolve; }));
+    const failed = readHistory(state, helper.id, () => new Promise((resolve, reject) => { fail = reject; }));
+    await readHistory(state, helper.id, async () => data);
+    finish({ agents: [], events: {} });
+    fail(Error('stale'));
+    await Promise.all([old, failed]);
+    assert.equal(state.hist.runs[0].prompt, 'new');
+    assert(!state.hist.error);
+    const leaving = readHistory(state, helper.id, async () => { throw Error('stale'); });
+    state.sel = state.hist = null;
+    await leaving;
+    assert.equal(state.hist, null);
+  }
+
+  // A provider change invalidates cached Patterns and any scan still in flight.
+  {
+    let scans = 0, finish;
+    const scan = async () => ({ sources: {}, at: Date.now(), count: ++scans });
+    assert.equal((await getPatterns(false, scan)).count, 1);
+    assert.equal((await getPatterns(false, scan)).count, 1);
+    const old = getPatterns(true, () => new Promise(resolve => { finish = resolve; }));
+    connectionChanged(true);
+    assert.equal((await getPatterns(false, scan)).count, 2);
+    finish({ sources: {}, at: Date.now(), count: 0 });
+    await old;
+    assert.equal((await getPatterns(false, scan)).count, 2);
+    connectionChanged(false);
+    assert.equal((await getPatterns(false, scan)).count, 3);
+  }
+
+  // Discovery stays local and disabling it never runs the CLI.
+  {
+    const saved = process.env.PATCHBAY_OPENCODE;
+    let calls = 0;
+    const missing = async () => { calls++; throw Error('missing'); };
+    process.env.PATCHBAY_OPENCODE = '0';
+    assert.equal(await available(missing), false);
+    assert.equal(calls, 0);
+    process.env.PATCHBAY_OPENCODE = '1';
+    assert.equal(await available(missing), false);
+    assert.equal(calls, 1);
+    assert.equal(await available(async () => ({ stdout: 'http://example.org:1234' })), false);
+    if (saved === undefined) delete process.env.PATCHBAY_OPENCODE;
+    else process.env.PATCHBAY_OPENCODE = saved;
+  }
+}
+
+testOpenCode().then(() => console.log(`ok (${agents.size} agents parsed, OpenCode fixtures passed)`));
