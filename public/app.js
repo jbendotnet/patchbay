@@ -631,8 +631,9 @@ function graph(a) {
     nodes.push(lead);
     edges.push({ from: 'you', to: lead.key, cls: lead.vm.status === 'working' ? 'flow' : 'done' });
     attachTools(nodes, edges, lead, leadEvs, R.t, lead.vm.status === 'working', R.t, 1200 * R.speed);
+    const next = H.runs[r.i + 1]?.t0 ?? Infinity;
     const procsAt = (evs, owner) => attachProcs(nodes, edges, owner, procsOf(evs, R.t, 1500 * R.speed).filter(p =>
-      a.engine === 'opencode' && !p.bg ? p.t0 >= r.t0 && p.t0 < (H.runs[r.i + 1]?.t0 ?? Infinity) : p.t0 >= r.t0 || p.status === 'running'), R.t, 1500 * R.speed, owner.vm.status === 'working');
+      processInRun(p, r, next, a.engine === 'opencode')), R.t, 1500 * R.speed, owner.vm.status === 'working');
     const byId = new Map([[a.id, lead]]);
     const team = r.team.map(id => ({ id, info: H.agents.get(id), evs: r.steps.get(id) })).filter(h => h.evs[0].t <= R.t);
     for (let pass = 0; pass < 5; pass++) for (const h of team) {
@@ -640,7 +641,7 @@ function graph(a) {
       // Wait a pass for a parent that appears later in the list; a parent outside this run means the lead.
       const parent = byId.get(h.info?.parentId) || (pass > 0 ? lead : null);
       if (!parent) continue;
-      const first = h.evs[0].t, last = h.evs[h.evs.length - 1].t;
+      const first = h.evs[0].t, last = helperEnd(h.evs, h.info?.engine === 'opencode');
       const node = { key: `a:${h.id}`, kind: 'agent', depth: parent.depth + 1, children: [], vm: replayVM(h.info || { id: h.id }, h.evs, R.t, first, last, false) };
       parent.children.push(node); byId.set(h.id, node); nodes.push(node);
       attachTools(nodes, edges, node, h.evs, R.t, node.vm.status === 'working', R.t, 1200 * R.speed);

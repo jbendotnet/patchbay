@@ -148,7 +148,7 @@ async function testOpenCode() {
   const { events, buildAgent, parseOpenCode, readAgent, refreshPending, refreshOnce, available, eventSession } = require('./opencode');
   const { publishOpenCode, unavailableOpenCode, history, getPatterns, connectionChanged, loadSession } = require('./server');
   const { openCodeSession, analyze, scanOpenCode } = require('./patterns');
-  const { runsOf, readHistory, readLive } = require('./public/runs');
+  const { runsOf, processInRun, helperEnd, readHistory, readLive } = require('./public/runs');
 
   const user = { type: 'user', time: { created: 1 }, text: 'Scan this project' };
   const session = { id: 'ses_a', parentID: 'ses_p', agent: 'general', title: 'Tests', location: { directory: '/project' }, time: { updated: 5 } };
@@ -199,6 +199,20 @@ async function testOpenCode() {
     assert.equal(analyze([s, { ...s, sid: 'ses_b' }], () => null).relearn[0].scans[0].sid, 'o:ses_a');
   }
 
+  // Late results extend the scan without moving subsequent work back into it.
+  {
+    const scans = ['tres', 'bgend'].map(k => openCodeSession([{ ...session, id: k }], [
+      { k: 'user', t: 0, s: 'Scan project' }, { k: 'tool', n: 'Bash', id: 'a', t: 60000, s: 'ls' },
+      { k: 'user', t: 120000, s: 'Next' }, { k, id: 'a', t: 180000, ok: true },
+      { k: 'text', t: 190000, s: 'Working' }, { k: 'tool', n: 'Read', t: 200000, s: 'a.js' }
+    ]));
+    assert.equal(analyze(scans, () => null).relearn[0].minutes, 6);
+    for (const s of scans) {
+      assert.deepEqual(s.runs.map(r => r.busy), [180000, 80000]);
+      assert.deepEqual(s.runs.map(r => r.actions), [1, 1]);
+    }
+  }
+
   // Two paths with identical display summaries still count as different files.
   {
     const dir = 'a'.repeat(170) + '/';
@@ -238,13 +252,24 @@ async function testOpenCode() {
       assert.equal(first.steps.get(helper.id).at(-1).t, t);
       assert(!second.steps.has(helper.id));
     }
-    history.set(helper.id, [{ k: 'tool', bg: true, id: 'job', t: 2 }, { k: 'tool', id: 'b', t: 12 },
+    history.set(helper.id, [{ k: 'tool', bg: true, id: 'job', t: 2 }, { k: 'err', t: 3 }, { k: 'tool', id: 'b', t: 12 },
       { k: 'bgend', id: 'job', t: 2000 }, { k: 'bgend', id: 'unknown', t: 2001 }]);
     const [first, second, third] = runsOf('o:ses_p', team, history);
     assert.equal(first.t1, 2000);
-    assert.deepEqual(first.steps.get(helper.id).map(e => e.k), ['tool', 'bgend']);
+    assert.deepEqual(first.steps.get(helper.id).map(e => e.k), ['tool', 'err', 'bgend']);
+    assert.equal(helperEnd(first.steps.get(helper.id), true), 3);
     assert.deepEqual(second.steps.get(helper.id).map(e => e.id), ['b']);
     assert.equal(third.steps.get(helper.id)[0].id, 'unknown');
+    const running = { t0: 2, bg: true, status: 'running' };
+    assert(processInRun(running, second, third.t0, true));
+    assert(!processInRun({ ...running, status: 'done' }, second, third.t0, true));
+    assert(!processInRun({ ...running, bg: false }, second, third.t0, true));
+    assert(!processInRun({ ...running, t0: 10 }, first, second.t0, true));
+    assert(processInRun({ ...running, t0: 10 }, first, second.t0, false));
+    team.get(helper.id).engine = 'claude';
+    const [original, later] = runsOf('o:ses_p', team, history);
+    assert.deepEqual(original.steps.get(helper.id), history.get(helper.id));
+    assert(!later.steps.has(helper.id));
   }
 
   // A broken session leaves the other projects, nested helpers and independent forks intact.

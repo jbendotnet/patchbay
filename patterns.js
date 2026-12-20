@@ -218,7 +218,7 @@ function analyze(sessions, mdTime = instructionTime) {
 function openCodeSession(team, events) {
   const lead = team[0], cwd = lead.location.directory;
   const s = { engine: 'opencode', source: team, sid: lead.id, cwd, title: lead.title, runs: [], fails: [] };
-  const commands = new Map();
+  const calls = new Map();
   let run, prev = '';
   for (const e of events) {
     if (e.k === 'user') {
@@ -226,18 +226,20 @@ function openCodeSession(team, events) {
       continue;
     }
     if (!run) continue;
-    if (e.t - run.t1 < 600e3) run.busy += e.t - run.t1;
-    run.t1 = e.t;
+    const call = e.k === 'tres' || e.k === 'bgend' ? calls.get(e.id) : null;
+    const owner = call?.run ?? run;
+    if (e.t - owner.t1 < 600e3) owner.busy += e.t - owner.t1;
+    owner.t1 = e.t;
     if (e.k === 'text') prev = e.s.slice(0, 400);
     if (e.k === 'tool') {
       run.actions++;
-      if (e.n === 'Bash') commands.set(e.id, { cmd: e.d || e.s, runT: run.t0 });
+      calls.set(e.id, { run, cmd: e.n === 'Bash' ? e.d || e.s : null });
       if (READS.has(e.n)) run.reads++;
       if (e.n === 'Read') run.files.add(rel(cwd, e.path || e.s));
     }
-    if (e.k === 'tres' && !e.ok && commands.has(e.id)) {
+    if (e.k === 'tres' && !e.ok && call?.cmd) {
       const error = errorLine(e.s);
-      if (error && !BLOCKED.test(error)) s.fails.push({ t: e.t, ...commands.get(e.id), error });
+      if (error && !BLOCKED.test(error)) s.fails.push({ t: e.t, cmd: call.cmd, runT: owner.t0, error });
     }
   }
   return s;

@@ -5,37 +5,54 @@ const task = s => String(s || '').replace(/^Working directory:[^\n]*\n+/, '').re
 const isRunStart = e => e.k === 'user' && !/^\s*(<(task-notification|agent-message|system-reminder)|\[SYSTEM NOTIFICATION)/.test(e.s);
 
 function runsOf(sid, agents, events) {
-  const lead = events.get(sid) || [], starts = lead.filter(isRunStart);
-  // A helper can finish a call after the lead has received its next prompt.
-  const callTimes = new Map();
-  for (const a of agents.values()) if (a.engine === 'opencode') {
-    const times = new Map();
-    for (const e of events.get(a.id) || []) if (e.k === 'tool') times.set(e.id, e.t);
-    callTimes.set(a.id, times);
+  const lead = events.get(sid) || [];
+  const runs = lead.filter(isRunStart).map((u, i) => ({
+    i, t0: u.t, t1: u.t + 1000, prompt: task(u.s), actions: 0, helpers: 0, team: [], steps: new Map([[sid, []]])
+  }));
+  function runAt(t) {
+    let lo = 0, hi = runs.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (runs[mid].t0 <= t) lo = mid + 1;
+      else hi = mid;
+    }
+    return runs[lo - 1];
   }
-  return starts.map((u, i) => {
-    const next = starts[i + 1]?.t ?? Infinity;
-    const inRun = (id, evs) => evs.filter(e => {
-      const t = e.k === 'tres' || e.k === 'bgend' ? callTimes.get(id)?.get(e.id) ?? e.t : e.t;
-      return t >= u.t && t < next;
-    });
-    const steps = new Map([[sid, inRun(sid, lead)]]), team = [];
-    for (const a of agents.values()) {
-      if (a.id === sid) continue;
-      const evs = events.get(a.id) || [];
-      // OpenCode can resume the same helper on another prompt. Claude helpers belong to their starting run.
-      const mine = a.engine === 'opencode' ? inRun(a.id, evs) : evs[0]?.t >= u.t && evs[0].t < next ? evs : [];
-      if (!mine.length) continue;
-      team.push(a.id);
-      steps.set(a.id, mine);
+  function assign(id, evs) {
+    const openCode = agents.get(id)?.engine === 'opencode';
+    // Claude helpers stay in their starting run. OpenCode can reuse a helper.
+    const fixed = id !== sid && !openCode;
+    const first = fixed && evs.length ? runAt(evs[0].t) : null;
+    const calls = new Map();
+    for (const e of evs) {
+      let run = fixed ? first : runAt(e.t);
+      if (openCode && e.k === 'tool') calls.set(e.id, run);
+      if ((e.k === 'tres' || e.k === 'bgend') && calls.has(e.id)) run = calls.get(e.id);
+      if (!run) continue;
+      if (!run.steps.has(id)) {
+        run.steps.set(id, []);
+        run.team.push(id);
+        run.helpers++;
+      }
+      run.steps.get(id).push(e);
+      run.t1 = Math.max(run.t1, e.t);
+      if (e.k === 'tool') run.actions++;
     }
-    let t1 = u.t + 1000, actions = 0;
-    for (const evs of steps.values()) for (const e of evs) {
-      t1 = Math.max(t1, e.t);
-      if (e.k === 'tool') actions++;
-    }
-    return { i, t0: u.t, t1, prompt: task(u.s), actions, helpers: team.length, team, steps };
-  });
+  }
+  assign(sid, lead);
+  for (const id of agents.keys()) if (id !== sid) assign(id, events.get(id) || []);
+  return runs;
+}
+
+function processInRun(p, run, next, openCode) {
+  if (!openCode) return p.t0 >= run.t0 || p.status === 'running';
+  if (p.t0 < run.t0) return p.bg && p.status === 'running';
+  return p.t0 < next;
+}
+
+function helperEnd(evs, openCode) {
+  if (!openCode) return evs.at(-1).t;
+  return evs.findLast(e => e.k !== 'bgend')?.t ?? evs[0].t;
 }
 
 async function readHistory(state, sid, getJSON) {
@@ -62,4 +79,4 @@ async function readLive(state, id, getJSON) {
   state.full.add(id);
 }
 
-if (typeof module !== 'undefined') module.exports = { runsOf, readHistory, readLive };
+if (typeof module !== 'undefined') module.exports = { runsOf, processInRun, helperEnd, readHistory, readLive };
