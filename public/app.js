@@ -14,6 +14,14 @@ const dur = ms => ms < 60e3 ? `${Math.max(1, Math.round(ms / 1000))} s` : ms < 3
 const mmss = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
 const shortModel = m => { const x = /claude-(\w+)-(\d+)-(\d+)/.exec(m || ''); return x ? `${x[1]} ${x[2]}.${x[3]}` : (m || ''); };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const med = xs => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[s.length >> 1]; };
+const lat = ms => ms < 1000 ? `${Math.round(ms)} ms` : ms < 60e3 ? `${(ms / 1000).toFixed(1)} s` : dur(ms);
+const money = n => `$${n < 10 ? n.toFixed(2) : Math.round(n).toLocaleString('en')}`;
+const pct = (a, b) => b ? `${Math.round(100 * a / b)}%` : '';
+const skillKey = s => String(s || '').split(':').pop();
+// claude.ai connectors are named by an id: their tool's prefix (ZohoMail_send...) says what they are.
+const mcpLabel = (server, tool) => !/^[0-9a-f]{8}-[0-9a-f]{4}-/.test(server) ? server.replace(/^claude_ai_/, '').replace(/^plugin_/, '').replace(/[_-]+/g, ' ')
+  : /^([A-Za-z][A-Za-z0-9]{2,})_/.exec(tool || '')?.[1] || `Connector ${server.slice(0, 8)}`;
 const cut = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n) + '…' : s; };
 const plain = s => String(s || '').replace(/\*\*|__|`/g, '').replace(/^\s*(#+|[-*]|\d+\.)\s+/gm, '');
 // Claude Code prefixes a helper's task with its working directory, and pastes come wrapped in tags.
@@ -59,6 +67,8 @@ const S = {
   graphKey: null, last: null, seen: new Set(), count: 0, fitPending: false, openItems: new Set(),
   // Patterns.
   pat: null, patMore: new Set(),
+  // The open session's numbers (GET /api/report), read with its history.
+  report: null, reportLoading: null,
 };
 const dirty = {};
 let raf = 0, soonT = 0;
@@ -88,6 +98,17 @@ const busyHelpers = a => (S.kids.get(a.id) || []).reduce((n, k) => n + (display(
 // shortcut: a background command counts as awaited for its first 30 min (a dev server runs for hours; nothing says which is which).
 const awaiting = a => Object.values(a.background || {}).filter(b => Date.now() - b.t < 30 * 60e3);
 const effective = a => { const st = display(a); return (st === 'idle' || st === 'done') && (busyHelpers(a) || awaiting(a).length) ? 'working' : st; };
+// Where a session's context compacts on its own: its own last auto-compaction, else the highest seen for that model.
+function vitals(a) {
+  const R = S.report?.id === a.id ? S.report : null, c = R?.cost;
+  // Claude Code records the cost when its process exits: shown only when no response came after that record.
+  const usd = c && !c.responsesSince ? c.usd : null;
+  const tip = [c ? (c.responsesSince ? `Claude Code recorded ${money(c.usd)} when it last closed; ${plural(c.responsesSince, 'response')} since are not counted yet.` : `Cost recorded by Claude Code: ${money(c.usd)}.`) : 'Cost: Claude Code records it when the session closes.',
+    a.ctx ? `Context of the last response: ${a.ctx.toLocaleString('en')} tokens.` : '', 'Opens its cost, tokens, time, approvals, skills, MCP servers and hooks (R).'].filter(Boolean).join('\n');
+  const parts = [usd != null ? money(usd) : '', a.ctx ? `${kfmt(a.ctx)} context` : ''].filter(Boolean);
+  if (S.run != null) return `<button class="vitals" data-act="report" aria-pressed="${S.node === 'report'}" title="This run's tokens, time, approvals, skills, MCP servers and hooks (R)."><b>Run report</b></button>`;
+  return `<button class="vitals" data-act="report" aria-pressed="${S.node === 'report'}" title="${esc(tip)}"><b>Session report</b>${parts.map(p => `<span>${esc(p)}</span>`).join('')}</button>`;
+}
 const teamOf = a => { const out = []; const walk = x => (S.kids.get(x.id) || []).forEach(k => { out.push(k); walk(k); }); walk(a); return out; };
 const isTop = a => a.kind === 'session' && (!a.parentId || !S.agents.has(a.parentId));
 const PC = ['#7FA2E8', '#E08FB3', '#8CCB7E', '#66C6DB', '#E39A7B', '#C9B2F5', '#9AB0C9'];
@@ -163,33 +184,37 @@ function ticksFrom(evs, n, t = Infinity, live = false) {
 }
 const ticksHtml = items => items.length ? `<ul class="ticks">${items.map(i => `<li class="${i.cls}"><span>${esc(i.text)}</span></li>`).join('')}</ul>` : '';
 // Tools are grouped the way you think of them: one node per kind of tool, per agent. Helpers are drawn as agents instead.
-function toolKind(n) {
+function toolKind(n, s) {
   if (n === 'Agent' || n === 'Task' || n === 'SubagentHandback') return null;
   if (/^(Bash|BashOutput|TaskOutput|TaskStop|KillShell|KillBash|Monitor|shell|exec_command|local_shell|container\.exec|PowerShell)$/i.test(n)) return ['term', 'Terminal', ICON.term];
   if (/^(Read|NotebookRead|LS)$/.test(n)) return ['read', 'Read files', ICON.file];
   if (/^(Edit|MultiEdit|Write|NotebookEdit|apply_patch)$/.test(n)) return ['edit', 'Edit files', ICON.pen];
   if (/^(Grep|Glob)$/.test(n)) return ['search', 'Search code', ICON.search];
   if (/^(WebSearch|WebFetch)$/.test(n)) return ['web', 'Web', ICON.globe];
-  if (n === 'Skill') return ['skill', 'Skills', ICON.book];
+  if (n === 'Skill') { const k = skillKey(s); return [`skill:${k}`, k || 'Skill', ICON.book]; }
   if (/^(AskUserQuestion|ExitPlanMode)$/.test(n)) return ['ask', 'Asks you', ICON.ask];
   if (/^(TodoWrite|TaskCreate|TaskUpdate|TaskList|update_plan)$/.test(n)) return ['todo', 'To-do list', ICON.list];
-  const m = /^mcp__(.+?)__/.exec(n);
-  if (m) return [`mcp:${m[1]}`, m[1].replace(/^claude_ai_/, '').replace(/^plugin_/, '').replace(/[_-]+/g, ' '), ICON.plug];
+  const m = /^mcp__(.+?)__(.*)$/.exec(n);
+  if (m) return [`mcp:${m[1]}`, mcpLabel(m[1], m[2]), ICON.plug];
   return [`t:${n}`, n, ICON.tool];
 }
 function toolGroups(evs, t = Infinity) {
   const res = new Map(), groups = new Map();
-  for (const e of evs) if (e.k === 'tres' && e.t <= t) res.set(e.id, e);
+  const go = new Map();
+  for (const e of evs) if (e.k === 'tres' && e.t <= t) res.set(e.id, e); else if (e.k === 'go' && e.t <= t) go.set(e.id, e.t);
   for (const e of evs) {
     if (e.k !== 'tool' || e.t > t) continue;
-    const kind = toolKind(e.n);
+    const kind = toolKind(e.n, e.s);
     if (!kind) continue;
     let g = groups.get(kind[0]);
-    if (!g) groups.set(kind[0], g = { key: kind[0], label: kind[1], icon: kind[2], calls: 0, fails: 0, open: 0, last: null, lastRes: null });
+    if (!g) groups.set(kind[0], g = { key: kind[0], label: kind[1], icon: kind[2], calls: 0, fails: 0, open: 0, last: null, lastRes: null, fromCall: [], fromStart: [], names: {} });
     const r = res.get(e.id);
     g.calls++; if (r && !r.ok) g.fails++; if (!r) g.open++;
     g.last = e; g.lastRes = r || null;
+    g.names[kind[1]] = (g.names[kind[1]] || 0) + 1;
+    if (r) { g.fromCall.push(r.t - e.t); if (go.has(e.id)) g.fromStart.push(r.t - go.get(e.id)); }
   }
+  for (const g of groups.values()) g.label = Object.entries(g.names).sort((x, y) => y[1] - x[1])[0][0];
   return [...groups.values()];
 }
 // Processes: background commands and watchers, and shell commands long enough that the agent sits waiting on them.
@@ -314,6 +339,7 @@ async function loadHistory(sid) {
     if (S.sel !== sid) return;
     const agents = new Map(h.agents.map(a => [a.id, a])), events = new Map(Object.entries(h.events));
     S.hist = { sid, loading: false, at: Date.now(), agents, events, runs: runsOf(sid, agents, events) };
+    loadReport(sid);
     if (S.wantRun) {
       const t = S.wantRun, runs = S.hist.runs;
       let i = runs.length - 1;
@@ -323,6 +349,14 @@ async function loadHistory(sid) {
     }
   } catch (e) { S.hist.loading = false; S.hist.error = e.message; }
   invalidate('runs', 'canvas');
+}
+async function loadReport(sid) {
+  if (S.reportLoading === sid) return;
+  S.reportLoading = sid;
+  try {
+    const r = await getJSON(`/api/report/${encodeURIComponent(sid)}`);
+    if (S.sel === sid) { S.report = r; invalidate('top', 'panel', 'runs', 'canvas'); if (S.run != null) renderLanes(); }
+  } catch {} finally { if (S.reportLoading === sid) S.reportLoading = null; }
 }
 function runsOf(sid, agents, events) {
   const lead = events.get(sid) || [];
@@ -345,7 +379,7 @@ function renderRuns() {
   let html = `<span class="label">Runs</span>`;
   if (!H || (H.loading && !H.runs.length)) html += '<span class="label">Loading the history…</span>';
   else if (!H.runs.length) html += '<span class="label">No runs yet</span>';
-  else html += H.runs.map(r => `<button class="rchip${S.run === r.i ? ' sel' : ''}" data-run="${r.i}" title="${esc(cut(r.prompt, 300))}"><b><span>${clock(r.t0)}</span><span>${r.i === H.runs.length - 1 && a && effective(a) === 'working' ? 'running now' : dur(r.t1 - r.t0)}</span>${r.helpers ? `<span>${plural(r.helpers, 'helper')}</span>` : ''}</b><span>${esc(cut(r.prompt, 60) || 'Run')}</span></button>`).join('');
+  else html += H.runs.map(r => `<button class="rchip${S.run === r.i ? ' sel' : ''}" data-run="${r.i}" title="${esc(cut(r.prompt, 300) + (S.report?.id === S.sel && S.report.runs[r.i] ? `\n${runLine(S.report.runs[r.i])}` : ''))}"><b><span>${clock(r.t0)}</span><span>${r.i === H.runs.length - 1 && a && effective(a) === 'working' ? 'running now' : dur(r.t1 - r.t0)}</span>${r.helpers ? `<span>${plural(r.helpers, 'helper')}</span>` : ''}</b><span>${esc(cut(r.prompt, 60) || 'Run')}</span></button>`).join('');
   html += live;
   if (el._html !== html) {
     const atEnd = el.scrollLeft + el.clientWidth >= el.scrollWidth - 30;
@@ -356,15 +390,17 @@ function renderRuns() {
   }
 }
 function openRun(i) {
-  if (i == null) { S.run = null; S.replay = null; S.node = null; S.graphKey = null; return invalidate(...ALL); }
+  const keep = S.node === 'report' ? 'report' : null;
+  if (i == null) { S.run = null; S.replay = null; S.node = keep; S.graphKey = null; return invalidate(...ALL); }
   const r = S.hist?.runs[i];
   if (!r) return;
   const len = r.t1 - r.t0, speed = [1, 2, 4, 8, 16, 32, 64, 128, 256].find(v => len / v <= 25e3) || 256;
-  S.run = i; S.node = null; S.graphKey = null;
+  S.run = i; S.node = keep; S.graphKey = null;
   S.replay = { t: r.t0, t0: r.t0, t1: r.t1, playing: true, speed };
   replayLast = 0;
   playRaf ||= requestAnimationFrame(playLoop);
   renderMarks(r);
+  renderLanes();
   invalidate(...ALL);
 }
 let playRaf = 0, replayLast = 0;
@@ -382,10 +418,17 @@ function playLoop(ts) {
 function renderPlayer() {
   const R = S.replay;
   $('#player').hidden = !R;
+  $('#lanes').hidden = !R;
   if (!R) return;
   $('#rpPlay').innerHTML = R.playing ? ICON.pause : ICON.play;
   if (document.activeElement !== $('#rpScrub')) $('#rpScrub').value = Math.round((R.t - R.t0) / Math.max(1, R.t1 - R.t0) * 1000);
   $('#rpTime').textContent = `${mmss(R.t - R.t0)} / ${mmss(R.t1 - R.t0)}`;
+  const lp = $('#lanePos'), cx = $('#lanes')._ctx;
+  if (lp) lp.style.left = `${((R.t - R.t0) / Math.max(1, R.t1 - R.t0) * 100).toFixed(2)}%`;
+  if (cx && $('#laneCtx')) {
+    let c = 0; for (const e of cx.uses) { if (e.t > R.t) break; c = e.c; }
+    $('#laneCtx').textContent = c ? `Context of the last response: ${kfmt(c)} tokens` : '';
+  }
   $('#rpSpeed').value = String(R.speed);
 }
 // Little ticks above the scrubber: one per action, so you can see where the busy moments are.
@@ -395,6 +438,84 @@ function renderMarks(r) {
   add(H.events.get(S.sel) || [], '');
   for (const id of r.team) add(H.events.get(id) || [], 'h');
   $('#marks').innerHTML = out.slice(0, 1500).join('');
+}
+// Above the scrubber: the run's numbers, its lead's context over time, and markers for what a dev looks for.
+function runLine(R) {
+  return `${kfmt(R.tokens.in)} tokens in, ${kfmt(R.tokens.out)} out`;
+}
+// What the lead agent had open at each moment of a run, from its timestamps: a tool call (from call to answer), a helper, or a question to you.
+const ACT = { tools: 'Tool call open', helpers: 'Helper at work', answers: 'Waiting for your answer', rest: 'Nothing open' };
+function activityOf(evs, t0, t1, helperSpans = []) {
+  const res = new Map(), by = { tools: [], helpers: [], answers: [] };
+  // Helpers started in the background return their call at once: their own first and last lines say when they worked.
+  for (const [a, b] of helperSpans) if (b > t0 && a < t1) by.helpers.push([Math.max(a, t0), Math.min(b, t1)]);
+  for (const e of evs) if (e.k === 'tres') res.set(e.id, e);
+  for (const e of evs) {
+    if (e.k !== 'tool' || e.t < t0 || e.t > t1) continue;
+    const r = res.get(e.id);
+    if (!r || r.t > t1) continue; // no answer in this run: its length is not known
+    const cat = e.n === 'Agent' || e.n === 'Task' ? 'helpers' : e.n === 'AskUserQuestion' || e.n === 'ExitPlanMode' ? 'answers' : 'tools';
+    if (r.t > e.t) by[cat].push([e.t, r.t]);
+  }
+  const merge = iv => { const out = []; for (const [a, b] of iv.sort((x, y) => x[0] - y[0])) { const l = out[out.length - 1]; if (l && a <= l[1]) l[1] = Math.max(l[1], b); else out.push([a, b]); } return out; };
+  const segs = {}; for (const k in by) segs[k] = merge(by[k]);
+  const len = iv => iv.reduce((n, [a, b]) => n + b - a, 0), total = {};
+  for (const k in segs) total[k] = len(segs[k]);
+  total.rest = Math.max(0, t1 - t0 - len(merge(Object.values(segs).flat().map(x => [...x]))));
+  return { segs, total };
+}
+const MARKS = { cmp: ['◆', 'compaction'], fail: ['!', 'call failed'], block: ['✕', 'blocked or refused'], you: ['●', 'you approved or answered'], retry: ['↻', 'network retry'], hook: ['⚙', 'hook over 1 s or failed'], miss: ['◌', 'cache miss'], skill: ['✦', 'skill loaded'], pr: ['⚑', 'pull request'], file: ['✎', 'file changed on disk, not by this agent'] };
+function renderLanes() {
+  const el = $('#lanes'), H = S.hist, r = S.run != null && H?.runs[S.run];
+  el.hidden = !r;
+  if (!r) { el.innerHTML = ''; el._ctx = null; return; }
+  const span = Math.max(1, r.t1 - r.t0), at = t => ((t - r.t0) / span * 100).toFixed(2);
+  const team = [S.sel, ...r.team], tools = new Map(), marks = [], count = {};
+  for (const id of team) for (const e of H.events.get(id) || []) if (e.k === 'tool') tools.set(e.id, e);
+  const add = (t, kind, text) => { count[kind] = (count[kind] || 0) + 1; marks.push(`<button class="mk ${kind}" data-seek="${t}" style="left:${at(t)}%" title="${esc(`+${mmss(t - r.t0)}  ${text}`)}">${MARKS[kind][0]}</button>`); };
+  for (const id of team) for (const e of H.events.get(id) || []) {
+    if (e.t < r.t0 || e.t > r.t1) continue;
+    const tool = e.k === 'tres' && tools.get(e.id), what = tool ? describe(tool.n, tool.s, tool.desc) : '';
+    if (e.cmp) add(e.t, 'cmp', noticeText(e));
+    else if (e.k === 'tres' && e.deny) add(e.t, 'block', `${DENIED[e.deny] || 'blocked'}: ${what}`);
+    else if (e.k === 'tres' && !e.ok) add(e.t, 'fail', `Failed: ${what}${e.s ? `. ${cut(e.s, 120)}` : ''}`);
+    else if (e.k === 'tres' && e.by === 'you' && !/^(AskUserQuestion|ExitPlanMode)$/.test(tool?.n || '')) add(e.t, 'you', `You approved: ${what}`);
+    else if (e.k === 'tool' && (e.n === 'AskUserQuestion' || e.n === 'ExitPlanMode')) add(e.t, 'you', e.n === 'ExitPlanMode' ? 'Asked you to approve a plan' : 'Asked you a question');
+    else if (e.retry) add(e.t, 'retry', noticeText(e));
+    else if (e.k === 'hook' && (e.ms >= 1000 || e.ok === false)) add(e.t, 'hook', `Hook ${e.s} ${e.ok === false ? 'failed' : `took ${lat(e.ms)}`}`);
+    else if (e.k === 'miss') add(e.t, 'miss', `Cache miss reported (${(e.why || 'reason not recorded').replace(/_/g, ' ')}): ${e.n.toLocaleString('en')} tokens were not in the cache`);
+    else if (e.k === 'skill') add(e.t, 'skill', `Loaded the ${e.s} skill`);
+    else if (e.k === 'pr') add(e.t, 'pr', e.s);
+    else if (e.k === 'uedit') add(e.t, 'file', noticeText(e));
+  }
+  const spans = r.team.map(id => { const t = (H.events.get(id) || []).map(e => e.t).filter(Boolean); return t.length ? [Math.min(...t), Math.max(...t)] : [0, 0]; });
+  const lead = H.events.get(S.sel) || [], act = activityOf(lead, r.t0, r.t1, spans);
+  const band = ['tools', 'helpers', 'answers'].flatMap(k => act.segs[k].map(([a, b]) => `<i class="seg ${k}" style="left:${at(a)}%;width:${Math.max(0.15, (b - a) / span * 100).toFixed(2)}%"></i>`)).join('');
+  const legendAct = ['tools', 'helpers', 'answers', 'rest'].filter(k => act.total[k] >= 1000)
+    .map(k => `<span><i class="sw ${k}"></i>${ACT[k]} ${dur(act.total[k])}</span>`).join('');
+  const legendMk = Object.keys(MARKS).filter(k => count[k]).map(k => `<span><b class="mk-s ${k}">${MARKS[k][0]}</b>${MARKS[k][1]}${count[k] > 1 ? ` (${count[k]})` : ''}</span>`).join('');
+  const uses = lead.filter(e => e.k === 'use' && e.t >= r.t0 && e.t <= r.t1);
+  el._ctx = { uses };
+  const R = S.report?.id === S.sel ? S.report.runs[r.i] : null;
+  el.innerHTML = `<div class="ln-head"><span class="ln-chip">${dur(r.t1 - r.t0)}</span>${R ? `<span class="ln-chip">${esc(runLine(R))}</span>` : ''}<span class="ln-now" id="laneCtx"></span>${R ? `<button class="ghost" data-act="copy-run" data-i="${r.i}" title="Copy this run's summary as Markdown, for a PR or a ticket">Copy summary</button>` : ''}</div>
+    <div class="ln-body"><div class="ln-labels"><span>Activity</span><span>Events</span></div>
+      <div class="ln-tracks"><div class="ln-band" title="What the lead agent had open at each moment, from its timestamps">${band}</div><div class="ln-marks">${marks.slice(0, 400).join('') || '<span class="ln-none">Nothing to flag in this run</span>'}</div><i class="ln-pos" id="lanePos"></i></div></div>
+    <div class="ln-legend">${legendAct}${legendMk ? `<span class="ln-sep"></span>${legendMk}` : ''}</div>`;
+  renderPlayer();
+}
+async function copyRun(i) {
+  const R = S.report?.runs[i], a = S.agents.get(S.sel);
+  if (!R) return toast('The numbers of this run are still being read.');
+  const T = R.time, n = (x, one, many) => `${x} ${x === 1 ? one : many}`;
+  const times = [T.toolCalls >= 1000 && `tool calls open ${dur(T.toolCalls)}`, T.helpers >= 1000 && `helpers at work ${dur(T.helpers)}`, T.answers >= 1000 && `waiting for your answer ${dur(T.answers)}`, T.hooks >= 1000 && `hooks ${lat(T.hooks)}`].filter(Boolean);
+  const cmp = R.context.compactions.length, blocked = R.decisions.blocked.length;
+  const events = [cmp && n(cmp, 'compaction', 'compactions'), blocked && `${blocked} blocked or refused`, R.retries && n(R.retries, 'network retry', 'network retries')].filter(Boolean);
+  const md = [`**${title(a)}**: run of ${day(R.t0)} at ${clock(R.t0)}, ${dur(R.t1 - R.t0)}`, `> ${cut(R.prompt, 200)}`, '',
+    ...(times.length ? [`- Time: ${times.join(', ')}`] : []),
+    `- Work: ${n(R.actions, 'action', 'actions')}, ${n(R.helpers, 'helper', 'helpers')}`,
+    `- Tokens: ${R.tokens.in.toLocaleString('en')} in, ${R.tokens.out.toLocaleString('en')} out`,
+    ...(events.length ? [`- Events: ${events.join(', ')}`] : []), ...R.results.prs.map(p => `- Pull request: ${p.url}`)].join('\n');
+  try { await navigator.clipboard.writeText(md); toast('Copied the run summary as Markdown.'); } catch { toast('Your browser did not allow copying.'); }
 }
 $('#rpScrub').addEventListener('input', e => { const R = S.replay; if (!R) return; R.playing = false; R.t = R.t0 + (+e.target.value / 1000) * (R.t1 - R.t0); renderPlayer(); invalidate('canvas', 'panel'); });
 $('#rpSpeed').addEventListener('change', e => { if (S.replay) S.replay.speed = +e.target.value; });
@@ -423,7 +544,7 @@ function renderTop() {
       ${r ? `<span class="pill replaying"><span class="lamp" data-status="waiting"></span>Replaying the run of ${clock(r.t0)}</span>`
         : `<span class="pill" data-status="${st}"><span class="lamp" data-status="${st}"></span>${team.length ? `Team of ${team.length + 1} agents${busy ? `, ${busy} working` : ''}` : st === 'working' ? 'Working alone' : 'Works alone'}</span>`}
       <span class="grow"></span><span class="meta">${esc(base(a.cwd))}, last active ${ago(a.lastTs)}</span>
-      ${r ? '<button data-run="live">Back to live</button>' : `${a.term ? termBtn(a) : ''}${patBtn}`}`;
+      ${vitals(a)}${r ? '<button data-run="live">Back to live</button>' : `${a.term ? termBtn(a) : ''}${patBtn}`}`;
   } else {
     const working = [...S.agents.values()].filter(isTop).filter(x => effective(x) === 'working').length;
     html = `${brand}<span class="crumb">/</span><span class="top-title">All agents</span><span class="grow"></span><span class="meta">${plural(working, 'session')} working right now</span>${patBtn}`;
@@ -562,9 +683,25 @@ function renderPatterns() {
       + sec('Prompts you keep sending', 'Long requests you type again and again.', prm);
     const none = [[relearn, 'projects being re-learned'], [corr, 'corrections'], [fails, 'repeated errors'], [prm, 'repeated prompts']].filter(([a]) => !a.length).map(([, w]) => w);
     if (none.length) html += `<p class="pt-none">Nothing repeats enough to be a pattern for ${none.join(', ')}.</p>`;
+    if (d.toolbox) html += toolboxHtml(d.toolbox, d.days);
   }
   const el = $('#patterns');
   if (el._html !== html) { el.innerHTML = html; el._html = html; }
+}
+
+// What your sessions used and what it cost, with what is installed and never used.
+function toolboxHtml(T, days) {
+  const c = T.cost, more = (list, what, how) => list.length ? `<details class="pt-unused"><summary>${plural(list.length, what)} ${how} in these sessions</summary><p>${list.map(n => `<code>${esc(n)}</code>`).join(' ')}</p></details>` : '';
+  const blocks = [
+    c.sessions ? `<h3>What it cost</h3><p class="pt-why">${money(c.total)} over ${plural(c.sessions, 'session')}, as Claude Code recorded it when each one last closed: work done since in a session still open is not in it. Click a session to open it.</p>
+      <div class="pt-cols">${table(['Project', 'Sessions', 'Cost'], c.projects.slice(0, 8).map(p => [esc(p.name), p.sessions, money(p.usd)]))}
+      ${table(['Costliest sessions', 'Project', 'Cost'], c.top.map(s => [`<button class="ghost" data-ev="${esc(s.sid)}|${s.t}" title="Open this session">${esc(cut(s.title, 44))}</button>`, esc(s.name), money(s.usd)]))}</div>` : '',
+    T.skills.length || T.unusedSkills.length ? `<h3>Skills</h3>${table(['Skill', 'Uses', 'Sessions', 'Projects'], T.skills.map(s => [esc(s.name), s.calls, s.sessions, esc(s.projects.join(', '))]))}${more(T.unusedSkills, 'listed skill', 'not called by an agent nor typed by you')}` : '',
+    T.mcp.length || T.unusedServers.length ? `<h3>MCP servers</h3>${table(['Server', 'Calls', 'Failed', 'Usually takes'], T.mcp.map(m => [esc(m.label), m.calls, m.errors ? `<span class="bad">${m.errors}</span>` : '0', `${lat(m.medianMs)} ${m.timedFrom === 'start' ? 'once started' : 'from the call'}`]))}
+      ${more(T.unusedServers, 'connected server', 'not called')}` : '',
+    T.hooks.length ? `<h3>Hooks</h3>${table(['Hook', 'Runs', 'Usually takes', 'Longest', 'In all', 'Failed'], T.hooks.map(h => [esc(h.name), h.runs, lat(h.medianMs), lat(h.maxMs), dur(h.totalMs), h.failed ? `<span class="bad">${h.failed}</span>` : '0']))}` : '',
+  ].filter(Boolean);
+  return blocks.length ? `<section class="pt-sec pt-toolbox"><h2>Your toolbox</h2><p class="pt-why">What your sessions used, how it behaved, and what Claude Code recorded it cost. Calls by helpers count too. MCP servers are named after their tools when Claude Code names them by an id.</p>${blocks.join('')}</section>` : '';
 }
 
 // ---------- the graph ----------
@@ -676,9 +813,10 @@ function liveVM(x, lead) {
   return { id: x.id, lead, title: title(x), status: st, role: lead ? (x.kind === 'subagent' ? 'This helper' : 'Lead agent') : 'Helper',
     sub: st === 'working' && t0 ? `working for ${dur(Date.now() - t0)}` : (STATUS_WORD[st] || st).toLowerCase(),
     now: sentence(x), items: ticksFrom(evs, 3, Infinity, st === 'working'),
-    meta: [plural(x.tools, 'action'), kids ? plural(kids, 'helper') : '', Object.keys(x.background || {}).length ? `${Object.keys(x.background).length} in the background` : '', shortModel(x.model)].filter(Boolean) };
+    meta: [plural(x.tools, 'action'), kids ? plural(kids, 'helper') : '', Object.keys(x.background || {}).length ? `${Object.keys(x.background).length} in the background` : '', shortModel(x.model), x.ctx ? `${kfmt(x.ctx)} context` : ''].filter(Boolean) };
 }
 // An agent as it was at moment t of a replay.
+const ctxAt = past => { const c = [...past].reverse().find(e => e.k === 'use')?.c; return c ? `${kfmt(c)} context` : ''; };
 function replayVM(info, evs, t, first, last, lead) {
   const st = t < last || (lead && t < S.replay.t1) ? 'working' : 'done';
   const past = evs.filter(e => e.t <= t);
@@ -687,7 +825,7 @@ function replayVM(info, evs, t, first, last, lead) {
   const now = st === 'done' ? (answer ? `${lead ? 'Answered' : 'Done'}: ${cut(plain(answer.s), 180)}` : 'Done')
     : !lastStep ? 'Thinking…' : lastStep.k === 'text' ? `Writing: ${cut(plain(lastStep.s), 120)}` : describe(lastStep.n, lastStep.s, lastStep.desc);
   return { id: info.id, lead, title: title(info), status: st, role: lead ? 'Lead agent' : 'Helper', sub: `${st === 'working' ? 'working' : 'done'}, ${mmss(Math.min(t, last) - first)} in`,
-    now, items: ticksFrom(past, 3, t, st === 'working'), meta: [plural(past.filter(e => e.k === 'tool').length, 'action') + ' so far', shortModel(info.model)].filter(Boolean) };
+    now, items: ticksFrom(past, 3, t, st === 'working'), meta: [plural(past.filter(e => e.k === 'tool').length, 'action') + ' so far', shortModel(info.model), ctxAt(past)].filter(Boolean) };
 }
 function nodeHtml(n) {
   if (n.kind === 'proc') {
@@ -701,13 +839,20 @@ function nodeHtml(n) {
   if (n.kind === 'tool') {
     const g = n.g;
     return `<span class="port up"></span><div class="t-head"><span class="t-icon">${g.icon}</span><span class="t-name">${esc(g.label)}</span><span class="t-count">${g.calls}${g.fails ? `<span class="t-fail">${g.fails} failed</span>` : ''}</span></div>
-      <div class="t-line">${esc(cut(describe(g.last.n, g.last.s, g.last.desc), 70))}</div>`;
+      <div class="t-line">${esc(cut(describe(g.last.n, g.last.s, g.last.desc), 70))}</div>${toolStats(g)}`;
   }
   if (n.kind === 'you') return `<div class="n-head"><span class="n-icon">${ICON.you}</span><div style="min-width:0;flex:1"><div class="n-name">You asked</div><div class="n-sub">at ${clock(n.t)}</div></div></div><div class="n-body"><div class="n-text">${esc(cut(n.text, 220))}</div></div><span class="port out"></span>`;
   const v = n.vm;
   return `<span class="port in"></span><div class="n-head"><span class="n-icon">${v.lead ? ICON.lead : ICON.helper}</span><div style="min-width:0;flex:1"><div class="n-name">${esc(v.title)}</div><div class="n-sub">${v.role}, ${esc(v.sub)}</div></div><span class="lamp" data-status="${v.status}"></span></div>
     <div class="n-body"><div class="n-now"><span>${esc(v.now)}</span></div>${v.items.length || v.meta.length ? `<div class="n-live">${ticksHtml(v.items)}<div class="n-meta">${v.meta.map(m => `<span>${esc(m)}</span>`).join('')}</div></div>` : ''}</div>
     ${n.children.length ? '<span class="port out"></span>' : ''}`;
+}
+// MCP servers carry how long their calls usually take: from the moment each started when every start is recorded,
+// else from the call (which then includes waiting for approval or for other calls).
+function toolStats(g) {
+  if (!g.key.startsWith('mcp:') || !g.fromCall.length) return '';
+  const started = g.fromStart.length === g.fromCall.length;
+  return `<div class="t-stats" title="${started ? 'Median time from the moment a call started to its answer' : 'Median time from the call to its answer, waiting for approval or for other calls included'}">usually ${esc(lat(med(started ? g.fromStart : g.fromCall)))}${started ? ' once started' : ''}</div>`;
 }
 const TOOL_COLS = 2, TOOL_GAP = 10, TOOL_DROP = 34;
 function layout(g, H) {
@@ -807,10 +952,29 @@ canvasEl.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === 
 function stepsHtml(evs, t = Infinity, from = 0) {
   const res = new Map();
   for (const e of evs) if (e.k === 'tres') res.set(e.id, e);
+  const go = new Map(evs.filter(e => e.k === 'go').map(e => [e.id, e.t]));
   return `<ol class="steps">${evs.filter(e => e.k === 'tool').map(e => {
-    const r = res.get(e.id), later = e.t > t, done = r && r.t <= t;
-    return `<li class="${later ? 'later' : done ? (r.ok ? 'ok' : 'fail') : 'run'}"><details class="step" data-tid="${esc(e.id)}" ${S.openItems.has(e.id) ? 'open' : ''}><summary>${from ? `<time>+${mmss(e.t - from)}</time>` : ''}${esc(describe(e.n, e.s, e.desc))}</summary><pre>${esc(e.d || e.s)}${r ? `\n\n${esc(r.s || '(no output)')}` : ''}</pre></details></li>`;
+    const r = res.get(e.id), later = e.t > t, done = r && r.t <= t, meta = done ? stepMeta(e, r, go.get(e.id)) : '';
+    return `<li class="${later ? 'later' : done ? (r.ok ? 'ok' : 'fail') : 'run'}"><details class="step" data-tid="${esc(e.id)}" ${S.openItems.has(e.id) ? 'open' : ''}><summary>${from ? `<time>+${mmss(e.t - from)}</time>` : ''}${esc(describe(e.n, e.s, e.desc))}${meta ? `<span class="s-meta">${esc(meta)}</span>` : ''}</summary><pre>${esc(e.d || e.s)}${r ? `\n\n${esc(r.s || '(no output)')}` : ''}</pre></details></li>`;
   }).join('')}</ol>`;
+}
+const APPROVED = { classifier: 'approved by auto mode', mode: 'allowed by the permission mode', rule: 'allowed by a permission rule', subcommandResults: 'allowed after checking each part of the command', settings: 'allowed, no reason recorded', other: 'allowed, reason recorded as "other"', answered: 'you answered' };
+const DENIED = { 'automode-blocked': 'blocked by auto mode', 'user-rejected': 'you refused it', 'permission-rule': 'blocked by a permission rule', 'automode-unavailable': 'blocked: auto mode was unavailable', rejected: 'refused' };
+// Who let a call run, how long it took, and how much came back. With its start recorded, approval and run time split.
+function stepMeta(e, r, started) {
+  const parts = [];
+  if (/^(AskUserQuestion|ExitPlanMode)$/.test(e.n)) return `you answered after ${lat(r.t - e.t)}`;
+  if (r.deny) parts.push(`${DENIED[r.deny] || r.deny}${r.cat ? ` (${r.cat.replace(/_/g, ' ')})` : ''}`);
+  else if (r.by === 'you') parts.push(started ? `you approved after ${lat(started - e.t)}, ran ${lat(r.t - started)}` : `you approved it, ${lat(r.t - e.t)} in all`);
+  else if (r.by) parts.push(APPROVED[r.by] || 'allowed');
+  if (!(r.by === 'you' && !r.deny)) parts.push(started ? `waited ${lat(started - e.t)}, ran ${lat(r.t - started)}` : `${lat(r.t - e.t)} from call to answer`);
+  return parts.join(', ');
+}
+function noticeText(e) {
+  if (e.cmp) return `Context compacted ${e.cmp.trig === 'auto' ? 'automatically' : 'on request'}: ${kfmt(e.cmp.pre)} → ${kfmt(e.cmp.post)} tokens`;
+  if (e.retry) return `${e.s} Retry ${e.retry} of ${e.max || '?'}.`;
+  if (e.k === 'uedit') return `${base(e.s)} changed on disk, not by this agent`;
+  return e.s;
 }
 function convo(evs) {
   const out = [];
@@ -818,17 +982,18 @@ function convo(evs) {
   const flush = () => { if (tools) out.push(`<div class="work-line">${plural(tools, 'action')}</div>`); tools = 0; };
   for (const e of evs) {
     if (e.k === 'tool') { tools++; continue; }
-    if (e.k === 'tres') continue;
+    if (!['user', 'text', 'sys', 'err', 'pr', 'uedit'].includes(e.k)) continue;
     flush();
     if (e.k === 'user') out.push(`<div class="bubble">${fmt(cut(task(e.s), 1500))}</div>`);
     else if (e.k === 'text') out.push(`<div class="reply">${fmt(e.s)}</div>`);
-    else out.push(`<p class="notice${e.k === 'err' ? ' err' : ''}">${esc(e.s)}</p>`);
+    else out.push(`<p class="notice${e.k === 'err' ? ' err' : ''}">${esc(noticeText(e))}</p>`);
   }
   flush();
   return out.slice(-40).join('');
 }
 function panelInfo() {
   if (!S.node || !S.sel) return null;
+  if (S.node === 'report') return reportInfo();
   const r = S.run != null && S.hist?.runs[S.run], R = S.replay;
   if (S.node === 'you') {
     const text = r ? r.prompt : task([...(S.events.get(S.sel) || [])].reverse().find(isRunStart)?.s || '');
@@ -848,7 +1013,7 @@ function panelInfo() {
   if (S.node.startsWith('t:')) {
     const n = S.last?.g.nodes.find(x => x.key === S.node);
     if (!n) return null;
-    const calls = n.evs.filter(e => (e.k === 'tool' && toolKind(e.n)?.[0] === n.g.key) || e.k === 'tres');
+    const calls = n.evs.filter(e => (e.k === 'tool' && toolKind(e.n, e.s)?.[0] === n.g.key) || e.k === 'tres' || e.k === 'go');
     const who = n.owner.vm.title;
     return { title: n.g.label, body: `<p class="help">Used by ${esc(who)}: ${plural(n.g.calls, 'call')}${n.g.fails ? `, ${n.g.fails} failed` : ''}${r ? ' in this run so far' : ' in its latest turn'}. Click a call to see exactly what ran and what came back.</p>
       ${stepsHtml(calls, r ? R.t : Infinity, r ? r.t0 : 0)}` };
@@ -884,23 +1049,94 @@ function toast(text) {
   el.textContent = text; el.hidden = false;
   clearTimeout(el._t); el._t = setTimeout(() => { el.hidden = true; }, 6000);
 }
+const table = (head, rows) => rows.length ? `<table class="rt"><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>` : '';
+const bars = rows => { const max = Math.max(1, ...rows.map(r => r[1])); return `<div class="bars">${rows.map(([name, v, label]) => `<div class="bar"><span title="${esc(name)}">${esc(name)}</span><i style="width:${(100 * v / max).toFixed(1)}%"></i><b>${esc(label)}</b></div>`).join('')}</div>`; };
+// A few plain sentences, each a recorded or measured fact worth acting on.
+function insights(R) {
+  const out = [], c = R.cost, x = R.extensions, d = R.decisions, T = R.time;
+  if (c) {
+    const top = Object.entries(c.byModel).sort((a, b) => b[1] - a[1])[0], all = Object.values(c.byModel).reduce((n, v) => n + v, 0);
+    out.push(`Claude Code recorded ${money(c.usd)}${top && Object.keys(c.byModel).length > 1 ? `, ${pct(top[1], all)} of it on ${shortModel(top[0])}` : ''}${c.responsesSince ? `, when it last closed. The ${plural(c.responsesSince, 'response')} since are not in it` : ''}.`);
+  }
+  const refused = d.blocked.filter(b => b.why === 'user-rejected').length, other = d.blocked.length - refused;
+  if (other) { const cats = {}; for (const b of d.blocked) if (b.cat) cats[b.cat] = (cats[b.cat] || 0) + 1; const top = Object.entries(cats).sort((a, b) => b[1] - a[1])[0]; out.push(`${other === 1 ? 'One call was' : `${other} calls were`} blocked${top ? `, ${top[1]} of them as ${top[0].replace(/_/g, ' ')}` : ''}.`); }
+  if (refused) out.push(`You refused ${plural(refused, 'call')}.`);
+  for (const m of x.mcp) if (m.errors) out.push(`${m.label} failed ${m.errors} of its ${plural(m.calls, 'call')}.`);
+  const cmp = R.context.compactions;
+  if (cmp.length) out.push(`Its context was compacted ${cmp.length === 1 ? `once, from ${kfmt(cmp[0].pre)} to ${kfmt(cmp[0].post)} tokens` : `${cmp.length} times`}.`);
+  if (T.turns >= 60e3) out.push(`Its turns took ${dur(T.turns)} in all, with tool calls open for ${dur(T.toolCalls)}.`);
+  const hooks = x.hooks.reduce((n, h) => n + h.totalMs, 0);
+  if (hooks >= 60e3) out.push(`Hooks ran for ${dur(hooks)} in all${x.hooks[0] ? `, ${dur(x.hooks[0].totalMs)} of it ${x.hooks[0].name}` : ''}.`);
+  if (R.results.prs.length) out.push(`It opened ${R.results.prs.length === 1 ? `pull request #${R.results.prs[0].number}` : `${R.results.prs.length} pull requests`}.`);
+  return out.slice(0, 5);
+}
+// A folded section: its headline shows while closed, and it stays open across redraws once opened.
+const fold = (id, title, headline, body) => body ? `<details class="rs" data-tid="rs:${id}" ${S.openItems.has(`rs:${id}`) ? 'open' : ''}><summary><span>${title}</span><b>${esc(headline)}</b></summary>${body}</details>` : '';
+const runsTable = R => table(['When', 'Prompt', 'Time', 'Tokens in', ''], R.runs.slice(-30).reverse().map(r => [`<button class="ghost" data-run="${r.i}" title="Replay this run">${clock(r.t0)}</button>`, esc(cut(r.prompt, 50)), dur(r.t1 - r.t0), kfmt(r.tokens.in), `<button class="ghost" data-act="copy-run" data-i="${r.i}" title="Copy as Markdown">Copy</button>`]));
+// The session's numbers: in short first, the details folded below. Every number is recorded or measured.
+function reportInfo() {
+  const sess = S.report?.id === S.sel ? S.report : null, scoped = S.run != null, name = scoped ? 'Run report' : 'Session report';
+  if (!sess) { loadReport(S.sel); return { title: name, body: '<p class="help">Reading the session…</p>' }; }
+  // A run has the session's sections, cost and startup aside: Claude Code records the cost per process, not per prompt.
+  const R = scoped ? sess.runs[S.run] : sess;
+  if (!R) return { title: name, body: '<p class="help">Reading this run…</p>' };
+  const intro = scoped ? `<p class="help">Run of ${day(R.t0)} at ${clock(R.t0)}, ${dur(R.t1 - R.t0)}: ${esc(cut(R.prompt, 140))}</p>`
+    : `<p class="help">${esc(base(R.cwd))}, from ${day(R.started)} ${clock(R.started)}${R.effort ? `, effort ${esc(R.effort)}` : ''}.</p>`;
+  const exp = scoped ? `<p class="help r-export">This run as <button class="ghost" data-act="copy-run" data-i="${R.i}">Markdown</button> or <button class="ghost" data-act="copy-json">JSON</button>. Its cost is not recorded: Claude Code records one for the whole session, when it closes.</p>`
+    : `<p class="help r-export">All of it as JSON, for your scripts: <a href="/api/report/${encodeURIComponent(R.id)}" target="_blank" rel="noopener">open the report</a> or <button class="ghost" data-act="copy-json">copy it</button>.</p>`;
+  if (!scoped && R.historyCut) return { title: name, body: `${intro}<p class="help">This session is longer than the 40 MB Patchbay reads, so its totals would be incomplete and are not shown. Its runs below are complete: replay one for its report.</p>${fold('runs', 'Runs', plural(R.runs.length, 'run'), runsTable(R))}${exp}` };
+  const c = scoped ? null : R.cost, cx = R.context, st = R.startup || {}, T = R.time, x = R.extensions, d = R.decisions;
+  const tk = scoped ? null : R.tokens, why = Object.entries(R.cache.reasons).map(([k, n]) => `${k.replace(/_/g, ' ')} (${n})`).join(', ');
+  const tokLine = tk ? `${(tk.input + tk.cacheRead + tk.cacheWrite).toLocaleString('en')} in (${tk.cacheRead.toLocaleString('en')} read from the cache, ${tk.cacheWrite.toLocaleString('en')} written to it), ${tk.output.toLocaleString('en')} out`
+    : `${R.tokens.in.toLocaleString('en')} in, ${R.tokens.out.toLocaleString('en')} out`;
+  const cost = `<dl>${scoped ? '' : `<dt>Recorded</dt><dd>${c ? `${money(c.usd)} by Claude Code when it last closed${c.recordedAt ? `, at ${clock(c.recordedAt)} on ${day(c.recordedAt)}` : ''}${c.responsesSince ? `. The ${plural(c.responsesSince, 'response')} since are not in it` : ''}` : 'Nothing yet: Claude Code records the cost when the session closes'}</dd>
+    ${c && Object.keys(c.byModel).length > 1 ? `<dt>By model</dt><dd>${Object.entries(c.byModel).map(([m, v]) => `${esc(shortModel(m))} ${money(v)}`).join(', ')}</dd>` : ''}
+    `}<dt>${scoped ? 'Lead and helpers' : 'Tokens'}</dt><dd>${tokLine}. Responses of the agents only: the checks of auto mode and the compactions are not in transcripts.</dd>
+    ${R.cache.misses ? `<dt>Cache misses</dt><dd>${R.cache.misses} reported, ${R.cache.tokensMissed.toLocaleString('en')} tokens not found in the cache: ${esc(why)}</dd>` : ''}</dl>`;
+  const context = `<dl>${cx.first ? `<dt>First response</dt><dd>${cx.first.toLocaleString('en')} tokens</dd>` : ''}<dt>Largest</dt><dd>${cx.largest.toLocaleString('en')} tokens</dd>
+    <dt>Compactions</dt><dd>${cx.compactions.length ? cx.compactions.map(k => `${clock(k.t)}: ${k.pre.toLocaleString('en')} → ${k.post.toLocaleString('en')} tokens${k.trig === 'auto' ? ', automatic' : k.trig ? ', on request' : ''}`).join('<br>') : 'None'}</dd></dl>`;
+  const tools = st.tools ? Object.entries(st.tools) : [], builtIn = st.tools?.['built-in'] || 0, mcpTools = tools.filter(([k]) => k !== 'built-in');
+  const startRows = scoped ? [] : [st.skills != null && ['Skills listed', st.skills], tools.length && ['Tools defined', `${builtIn} built in${mcpTools.length ? `, ${mcpTools.reduce((n, [, v]) => n + v, 0)} from ${plural(mcpTools.length, 'MCP server')}` : ''}`],
+    st.deferredTools != null && ['More tools, loaded on demand', st.deferredTools], st.mcpServers.length && ['MCP servers with instructions', st.mcpServers.length], st.memoryFiles.length && ['Memory files', st.memoryFiles.map(base).join(', ')]].filter(Boolean);
+  const timeRows = [['Turns, as Claude Code timed them', T.turns], ['Tool calls open (call to answer)', T.toolCalls], ['Helpers at work', T.helpers], ['Waiting for your answers', T.answers], ['Hooks', T.hooks]].filter(r => r[1] >= 500);
+  const ok = Object.entries(d).filter(([k]) => k !== 'blocked').sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k === 'you' ? 'you approved' : APPROVED[k] || k} ${n}`).join(', ');
+  const prs = R.results.prs.filter(p => /^https?:\/\//.test(p.url));
+  const mcpFails = x.mcp.reduce((n, m) => n + m.errors, 0), hookMs = x.hooks.reduce((n, h) => n + h.totalMs, 0), unknownFails = x.hooks.reduce((n, h) => n + h.failedUnknown, 0);
+  const said = insights(R);
+  const body = `${intro}
+    ${said.length ? `<div class="r-short"><h3>In short</h3><ul>${said.map(t => `<li>${esc(t)}</li>`).join('')}</ul></div>` : ''}
+    ${scoped ? fold('cost', 'Tokens', `${kfmt(R.tokens.in)} in`, cost) : fold('cost', 'Cost and tokens', c ? `${money(c.usd)} recorded` : 'cost not recorded yet', cost)}
+    ${cx.largest ? fold('ctx', 'Context', `largest ${kfmt(cx.largest)}${cx.compactions.length ? `, ${plural(cx.compactions.length, 'compaction')}` : ''}`, context) : ''}
+    ${fold('start', 'Loaded at startup', st.skills != null ? `${st.skills} skills listed` : '', startRows.length && `<dl>${startRows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(String(v))}</dd>`).join('')}</dl>`)}
+    ${fold('time', 'Time', T.turns ? `${dur(T.turns)} of turns` : '', timeRows.length && `${bars(timeRows.map(([n, v]) => [n, v, dur(v)]))}${c?.apiMs ? `<p class="help">Claude Code's own count, until it last closed: ${dur(c.apiMs)} waiting on the API, ${dur(c.toolMs)} running tools.</p>` : ''}`)}
+    ${fold('ok', 'Approvals', d.blocked.length ? `${d.blocked.length} blocked or refused` : 'nothing blocked', `<p class="help">${esc(ok || 'No decisions recorded.')}.</p>${table(['Blocked or refused', 'Why'], d.blocked.slice(-20).map(b => [esc(cut(describe(b.tool, b.what), 60)), esc(`${DENIED[b.why] || b.why}${b.cat ? `, ${b.cat.replace(/_/g, ' ')}` : ''}`)]))}`)}
+    ${fold('skills', 'Skills', plural(x.skills.length, 'skill'), x.skills.length && table(['Skill', 'Uses', 'Loaded by'], x.skills.map(s => [esc(s.name), s.calls, s.by === 'you' ? 'you' : 'the agent'])))}
+    ${fold('mcp', 'MCP servers', `${plural(x.mcp.length, 'server')}${mcpFails ? `, ${plural(mcpFails, 'failure')}` : ''}`, x.mcp.length && table(['Server', 'Calls', 'Failed', 'Usually takes'], x.mcp.map(m => [esc(m.label), m.calls, m.errors ? `<span class="bad">${m.errors}</span>` : '0', `${lat(m.medianMs)} ${m.timedFrom === 'start' ? 'once started' : 'from the call'}`])))}
+    ${fold('hooks', 'Hooks', `${dur(hookMs)} in all`, x.hooks.length && table(['Hook', 'Runs', 'Usually takes', 'Longest', 'Failed'], x.hooks.map(h => [esc(h.name), h.runs, lat(h.medianMs), lat(h.maxMs), h.failed ? `<span class="bad">${h.failed}</span>` : '0'])) + (unknownFails ? `<p class="help">Stop hooks failed ${plural(unknownFails, 'more time')} when several ran together; the record does not say which one.</p>` : ''))}
+    ${fold('helpers', 'Helpers', plural(x.helpers.length, 'helper'), x.helpers.length && table(['Helper', 'Model', 'Time', 'Actions', 'Tokens in'], x.helpers.map(h => [esc(cut(h.title || h.type, 40)), esc(shortModel(h.model)), dur(h.ms), h.actions, kfmt(h.tokens.in)])))}
+    ${fold('prs', 'Pull requests', prs.map(p => `#${p.number}`).join(', '), prs.length && `<p>${prs.map(p => `<a href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">#${esc(p.number)}</a>`).join(', ')}</p>`)}
+    ${scoped ? '' : fold('runs', 'Runs', plural(R.runs.length, 'run'), runsTable(R))}
+    ${exp}`;
+  return { title: name, body };
+}
 function renderPanel() {
   dirty.panel = false;
   const info = panelInfo(), panel = $('#panel');
   $('#main').classList.toggle('with-panel', !!info);
   panel.hidden = !info;
+  $('#top .vitals')?.setAttribute('aria-pressed', S.node === 'report');
   if (!info) return;
   const html = `<div class="p-top"><h2>${esc(info.title)}</h2><button class="icon" data-act="close-panel" aria-label="Close" title="Close (Esc)">×</button></div><div class="p-body">${info.body}</div>`;
   if (panel._html !== html) { const top = panel.querySelector('.p-body')?.scrollTop; panel.innerHTML = html; panel._html = html; if (top) panel.querySelector('.p-body').scrollTop = top; }
 }
-$('#panel').addEventListener('toggle', e => { const d = e.target; if (d.classList?.contains('step')) d.open ? S.openItems.add(d.dataset.tid) : S.openItems.delete(d.dataset.tid); }, true);
+$('#panel').addEventListener('toggle', e => { const d = e.target; if (d.dataset?.tid) d.open ? S.openItems.add(d.dataset.tid) : S.openItems.delete(d.dataset.tid); }, true);
 
 // ---------- navigation, clicks, keys ----------
 function open(id, view = null) {
   S.sel = id || null;
   S.view = id ? null : view;
   if (id) localStorage.sel = id; else localStorage.removeItem('sel');
-  S.node = null; S.run = null; S.replay = null; S.graphKey = null; S.hist = null;
+  S.node = null; S.run = null; S.replay = null; S.graphKey = null; S.hist = null; S.report = null;
   $('#home').hidden = !!id || !!S.view;
   $('#patterns').hidden = S.view !== 'patterns';
   $('#canvas').hidden = !id;
@@ -913,6 +1149,8 @@ document.addEventListener('click', e => {
   if (o) return open(o.dataset.open);
   const ev = t.closest('[data-ev]');
   if (ev) { const [sid, ts] = ev.dataset.ev.split('|'); return goEvidence(sid, +ts); }
+  const seek = t.closest('[data-seek]');
+  if (seek && S.replay) { const R = S.replay; R.playing = false; R.t = clamp(+seek.dataset.seek, R.t0, R.t1); renderPlayer(); return invalidate('canvas', 'panel'); }
   const run = t.closest('[data-run]');
   if (run) {
     const i = run.dataset.run === 'live' ? null : +run.dataset.run, r = i != null && S.hist?.runs[i], a = S.agents.get(S.sel);
@@ -929,6 +1167,9 @@ document.addEventListener('click', e => {
   else if (act === 'pt-more') { const k = t.closest('[data-key]').dataset.key; S.patMore.has(k) ? S.patMore.delete(k) : S.patMore.add(k); invalidate('patterns'); }
   else if (act === 'pt-copy') copyCorrections(t.closest('[data-key]'));
   else if (act === 'terminal') goTerminal(t.closest('[data-id]').dataset.id);
+  else if (act === 'report') { S.node = S.node === 'report' ? null : 'report'; invalidate('canvas', 'panel'); }
+  else if (act === 'copy-run') copyRun(+t.closest('[data-i]').dataset.i);
+  else if (act === 'copy-json') { const run = S.run != null ? S.report?.runs[S.run] : null; navigator.clipboard.writeText(JSON.stringify(run || S.report, null, 2)).then(() => toast(`Copied the ${run ? 'run' : 'session'} report as JSON.`), () => toast('Your browser did not allow copying.')); }
   else if (act === 'older') { S.showOlder = !S.showOlder; invalidate('side'); }
   else if (act === 'close-panel') { S.node = null; invalidate('canvas', 'panel'); }
   else if (act === 'rp-play') togglePlay();
@@ -961,6 +1202,7 @@ document.addEventListener('keydown', e => {
     if (next) { e.preventDefault(); open(next); requestAnimationFrame(() => document.querySelector('.srow.sel')?.scrollIntoView({ block: 'nearest' })); }
   }
   else if ((k === 'f' || k === 'F') && S.sel) fit();
+  else if ((k === 'r' || k === 'R') && S.sel && S.view !== 'patterns') { S.node = S.node === 'report' ? null : 'report'; invalidate('canvas', 'panel'); }
   else if ((k === '+' || k === '=') && S.sel) zoomBy(1.2);
   else if (k === '-' && S.sel) zoomBy(1 / 1.2);
 });
