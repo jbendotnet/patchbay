@@ -243,11 +243,22 @@ main.with-panel { grid-template-columns: 290px minmax(0, 1fr) 420px; }
 .rchip span { font-size: 12.5px; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rchip.live { flex-direction: row; align-items: center; gap: 8px; }
 .rchip.live.sel { border-color: var(--lamp); background: #2B2614; }
-.player { display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 6px 10px; box-shadow: 0 8px 24px #0006; }
+.player { position: relative; display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 6px 10px; box-shadow: 0 8px 24px #0006; }
 #rpPlay { width: 32px; height: 32px; padding: 0; justify-content: center; }
-.scrub { position: relative; width: min(520px, 50vw); height: 28px; display: flex; align-items: center; }
-.scrub input { position: relative; width: 100%; accent-color: var(--wait); padding: 0; border: 0; background: transparent; z-index: 1; }
-.marks { position: absolute; left: 6px; right: 6px; top: 2px; height: 7px; }
+/* The scrubber draws its own rail: the slider overhangs it by half a thumb on each side, so 0 % and 100 % sit
+   exactly at the rail's ends, in every browser. The ticks and the lanes above use the same span. */
+.scrub { position: relative; width: min(520px, 50vw); height: 28px; }
+.rail { position: absolute; left: 0; right: 0; top: 50%; height: 4px; margin-top: -2px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.rail i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--wait); }
+.scrub input { -webkit-appearance: none; appearance: none; position: absolute; left: -7px; top: 0; width: calc(100% + 14px); height: 28px; margin: 0; padding: 0; border: 0; background: transparent; z-index: 1; cursor: pointer; }
+.scrub input::-webkit-slider-runnable-track { height: 28px; background: transparent; }
+.scrub input::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; margin-top: 7px; border: 0; border-radius: 50%; background: var(--wait); }
+.scrub input::-moz-range-track { background: transparent; }
+.scrub input::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: var(--wait); }
+.scrub input:focus-visible { outline: none; }
+.scrub input:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--text); }
+.scrub input:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--text); }
+.marks { position: absolute; left: 0; right: 0; top: 2px; height: 7px; }
 .marks i { position: absolute; top: 0; width: 2px; height: 7px; border-radius: 1px; background: var(--t-lead); opacity: .8; }
 .marks i.h { background: var(--t-helper); }
 .marks i.u { background: var(--t-you); height: 9px; top: -1px; }
@@ -309,13 +320,15 @@ pre.cmd { font: 12px/1.45 var(--f-code); background: var(--bg); border-radius: 6
 .t-stats { margin-top: 3px; font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .s-meta { display: block; font-size: 11.5px; color: var(--faint); margin-top: 1px; }
 /* Replay lanes. Labels sit left of the scrubber, so each track starts where the scrubber's track does (6 px in). */
-.lanes { position: absolute; left: -71px; right: -5px; bottom: calc(100% + 16px); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px 9px; box-shadow: 0 8px 24px #0006; }
-.ln-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.lanes { position: absolute; left: -1px; right: -1px; bottom: calc(100% + 10px); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 8px 0 9px; box-shadow: 0 8px 24px #0006; }
+.ln-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin-bottom: 8px; padding: 0 12px; }
 .ln-chip { background: var(--bg); border-radius: 10px; padding: 2px 8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ln-now { flex: 1; text-align: right; color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ln-head button { padding: 2px 8px; font-size: 12px; }
-.ln-body { display: grid; grid-template-columns: 58px 1fr; gap: 8px; }
-.ln-labels { display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: var(--faint); }
+/* Three columns: the scrubber's left side, its exact span (measured, see renderPlayer), its right side, where the row names go. */
+.ln-body { display: grid; grid-template-columns: var(--tl, 56px) 1fr var(--tr, 150px); }
+.ln-tracks { grid-column: 2; }
+.ln-labels { grid-column: 3; padding-left: 12px; display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: var(--faint); }
 .ln-labels span { height: 14px; line-height: 14px; }
 .ln-tracks { position: relative; display: flex; flex-direction: column; gap: 6px; }
 .ln-band { position: relative; height: 14px; border-radius: 3px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }
@@ -329,7 +342,7 @@ pre.cmd { font: 12px/1.45 var(--f-code); background: var(--bg); border-radius: 6
 .mk.cmp, .mk-s.cmp { color: var(--t-lead); } .mk.fail, .mk-s.fail { color: var(--err); font-weight: bold; } .mk.block, .mk-s.block { color: var(--err); } .mk.you, .mk-s.you { color: var(--t-you); } .mk.retry, .mk-s.retry, .mk.miss, .mk-s.miss { color: var(--lamp-text); }
 .mk.hook, .mk-s.hook { color: var(--t-proc); } .mk.skill, .mk-s.skill { color: var(--wait); } .mk.pr, .mk-s.pr { color: var(--idle); } .mk.file, .mk-s.file { color: var(--muted); }
 .ln-pos { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--text); pointer-events: none; }
-.ln-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; font-size: 11px; color: var(--faint); }
+.ln-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; padding: 0 12px; font-size: 11px; color: var(--faint); }
 .ln-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; }
 .mk-s { font-weight: normal; }

@@ -423,8 +423,12 @@ function renderPlayer() {
   $('#rpPlay').innerHTML = R.playing ? ICON.pause : ICON.play;
   if (document.activeElement !== $('#rpScrub')) $('#rpScrub').value = Math.round((R.t - R.t0) / Math.max(1, R.t1 - R.t0) * 1000);
   $('#rpTime').textContent = `${mmss(R.t - R.t0)} / ${mmss(R.t1 - R.t0)}`;
-  const lp = $('#lanePos'), cx = $('#lanes')._ctx;
-  if (lp) lp.style.left = `${((R.t - R.t0) / Math.max(1, R.t1 - R.t0) * 100).toFixed(2)}%`;
+  const pct = `${((R.t - R.t0) / Math.max(1, R.t1 - R.t0) * 100).toFixed(2)}%`, lp = $('#lanePos'), cx = $('#lanes')._ctx;
+  $('#rpFill').style.width = pct;
+  if (lp) lp.style.left = pct;
+  const sc = $('#scrub'), ln = $('#lanes'), tl = `${sc.offsetLeft}px`, tr = `${$('#player').clientWidth - sc.offsetLeft - sc.offsetWidth}px`;
+  if (ln.style.getPropertyValue('--tl') !== tl) ln.style.setProperty('--tl', tl);
+  if (ln.style.getPropertyValue('--tr') !== tr) ln.style.setProperty('--tr', tr);
   if (cx && $('#laneCtx')) {
     let c = 0; for (const e of cx.uses) { if (e.t > R.t) break; c = e.c; }
     $('#laneCtx').textContent = c ? `Context of the last response: ${kfmt(c)} tokens` : '';
@@ -498,9 +502,9 @@ function renderLanes() {
   el._ctx = { uses };
   const R = S.report?.id === S.sel ? S.report.runs[r.i] : null;
   el.innerHTML = `<div class="ln-head"><span class="ln-chip">${dur(r.t1 - r.t0)}</span>${R ? `<span class="ln-chip">${esc(runLine(R))}</span>` : ''}<span class="ln-now" id="laneCtx"></span>${R ? `<button class="ghost" data-act="copy-run" data-i="${r.i}" title="Copy this run's summary as Markdown, for a PR or a ticket">Copy summary</button>` : ''}</div>
-    <div class="ln-body"><div class="ln-labels"><span>Activity</span><span>Events</span></div>
-      <div class="ln-tracks"><div class="ln-band" title="What the lead agent had open at each moment, from its timestamps">${band}</div><div class="ln-marks">${marks.slice(0, 400).join('') || '<span class="ln-none">Nothing to flag in this run</span>'}</div><i class="ln-pos" id="lanePos"></i></div></div>
-    <div class="ln-legend">${legendAct}${legendMk ? `<span class="ln-sep"></span>${legendMk}` : ''}</div>`;
+    <div class="ln-body"><div class="ln-tracks"><div class="ln-band" title="What the lead agent had open at each moment, from its timestamps">${band}</div>${marks.length ? `<div class="ln-marks">${marks.slice(0, 400).join('')}</div>` : ''}<i class="ln-pos" id="lanePos"></i></div>
+      <div class="ln-labels"><span>Activity</span>${marks.length ? '<span>Events</span>' : ''}</div></div>
+    <div class="ln-legend">${legendAct}${legendAct ? '<span class="ln-sep"></span>' : ''}${legendMk || '<span>Nothing to flag in this run</span>'}</div>`;
   renderPlayer();
 }
 async function copyRun(i) {
