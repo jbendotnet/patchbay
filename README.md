@@ -34,11 +34,30 @@ npx github:ktataa/patchbay
 
 **One session as a graph.** Pick a session to see it left to right: your prompt, the lead agent, and the helpers it started (and theirs), each connection labelled with the task it handed over. Every card says, in plain words, what that agent is doing right now, how long it has been at it, and its last few actions.
 
-**Tools and processes.** Under each agent hang the tools it used in its current turn, one node per kind: Terminal, Read files, Edit files, Search code, Web, each MCP server by name, Skills, To-do list. A call in flight lights its line; the result flashes back green, or red if it failed. Background commands, watchers and shell commands that run 5 seconds or more get their own node beside the agent, with a line that reads *waiting for it* while the agent waits.
+**Tools and processes.** Under each agent hang the tools it used in its current turn, one node per kind: Terminal, Read files, Edit files, Search code, Web, To-do list, one per MCP server and one per skill. MCP nodes show how long their calls usually take, from the call to its answer. claude.ai connectors, which transcripts name by an id, are named after their tools (Zoho, Firecrawl…). A call in flight lights its line; the result flashes back green, or red if it failed. Background commands, watchers and shell commands that run 5 seconds or more get their own node beside the agent, with a line that reads *waiting for it* while the agent waits.
 
 **Live state, and a way back to the terminal.** Claude Code keeps its own list of running sessions, and Patchbay reads it every 2 seconds. A session stuck at a permission prompt shows as *needs you*, with the step it wants to take. A session whose Claude Code was closed mid-work says so, instead of looking busy forever. While a session runs, **Go to its terminal** (in the header, or on any of its agents) brings that terminal forward. On macOS, this opens the exact tab in Terminal and iTerm2, and the right window in VS Code, Cursor and Windsurf.
 
 **Every prompt is a run.** The bar at the bottom lists one run per prompt you sent. Pick one to replay it: play, pause, scrub, speed from 1× to 256×. Helpers, tools and processes appear when they started and light up at every call. **Live** brings you back to now.
+
+**Lanes above the scrubber.** A replayed run shows its length and tokens, the context of the response at the moment you are watching, and two rows aligned with the scrubber:
+- **Activity:** what the lead agent had open at each moment, from its timestamps: a tool call (from the call to its answer), a helper at work, a question waiting for your answer.
+- **Events:** the moments a dev looks for: ◆ compaction, ✕ blocked or refused call, ● you stepped in, ↻ network retry, ⚙ slow or failed hook, ◌ cache miss, ✦ skill loaded, ⚑ pull request, ✎ a file changed on disk, not by this agent.
+
+A legend lists only what the run contains. Hover a marker for the details, click it to jump there. **Copy summary** puts the run in Markdown on your clipboard, for a PR or a ticket.
+
+**The numbers of a session.** The **Session report** button in the header shows the cost Claude Code recorded for the session and the context of its last response. Click it, or press `R`, to open the report. It opens with a few plain sentences (what it cost and on which model, what was blocked, which server failed, how it compacted, how long its turns took). The details sit below, folded:
+- **Cost and tokens:** with the cache misses Claude Code reported and their cause.
+- **Context:** its first and largest size, and each compaction.
+- **What loads at startup:** skills listed, tools defined, tools loaded on demand, MCP servers with instructions, memory files.
+- **Time:** turns as Claude Code timed them, tool calls open, helpers at work, your answers, hooks.
+- **Approvals:** who approved each call, and what auto mode blocked.
+- **Skills, MCP servers (calls, failures, latency), hooks and helpers.**
+- **Pull requests, and every run with its time and tokens.**
+
+**The numbers of a run.** While you replay a run, the button becomes **Run report**: the same sections, for that run and the helpers it started. Switching runs keeps it open. A run has no cost: Claude Code records one for the whole session, when it closes.
+
+Each agent card shows the context of its last response, and each step in the panel says who let it run (auto mode, a permission rule, you) and how long it took from the call to its answer.
 
 ![Replaying a run: helpers pop in as they were started, then jumping to a moment with the scrubber](docs/media/videos/04-replay.gif)
 
@@ -54,12 +73,13 @@ npx github:ktataa/patchbay
 - *What you keep correcting*: follow-ups that set the agent straight ("no…", "actually…", "instead…"), each with what the agent had just said.
 - *Errors that keep coming back*: the same error in several sessions, with the fact the agents are missing.
 - *Prompts you keep sending*: long requests typed again and again, worth turning into a skill or a slash command.
+- *Your toolbox*: what your sessions cost per project, the costliest ones, the skills and MCP servers you use (with each server's failures and usual time), the listed skills and connected servers not used in these sessions, and the time your hooks take.
 
 Every line is evidence: click it to open that session and replay the moment it happened. The matching is deliberately simple, so read each line before acting on it.
 
 ![Patterns: a project re-learned in three sessions, corrections, an error that keeps coming back, then a correction opened as a replay](docs/media/videos/05-patterns.gif)
 
-**Keys:** `P` patterns, `↑` `↓` sessions, `[` `]` previous and next run, `Space` play or pause, `F` fit, `+` `-` zoom, `Esc` close or go back.
+**Keys:** `P` patterns, `R` session report, `↑` `↓` sessions, `[` `]` previous and next run, `Space` play or pause, `F` fit, `+` `-` zoom, `Esc` close or go back.
 
 ## Configuration
 
@@ -89,6 +109,14 @@ Your transcripts hold your prompts, your code and whatever your agents read, so 
 
 Do not expose its port to a network: anyone who can reach it can read your transcripts.
 
+## Report API
+
+`GET /api/report/<session id>` returns a session's numbers as JSON, for your own scripts. The session id is the one in the page (`c:` and Claude Code's session id). It holds `cost` (`usd`, `byModel`, `recordedAt`, `responsesSince`, `apiMs`, `toolMs`), `tokens`, `cache`, `context` (with `compactions`), `startup`, `time`, `decisions` (with `blocked`), `extensions` (`skills`, `mcp`, `hooks`, `helpers`), `results` (`prs`), and `runs`, one per prompt, each with its own `tokens` and the same sections (`cache`, `context`, `time`, `decisions`, `extensions`, `results`, `retries`), cost and startup aside. Every value is recorded in the transcripts or measured from their timestamps. For a session longer than 40 MB it holds only `runs` (`historyCut: true`). Times are in milliseconds since 1970. It answers on `localhost` only, like the page.
+
+```bash
+curl -s localhost:4317/api/report/c:<session-id> | jq '.runs[] | {prompt, tokens, time, blocked: (.decisions.blocked | length)}'
+```
+
 ## How it works
 
 `server.js` watches `~/.claude/projects` (each session, and its helpers in `subagents/`) and `~/.codex/sessions`, reads Claude Code's list of running sessions in `~/.claude/sessions`, and parses new transcript lines as they are written. `opencode.js` listens to the OpenCode event stream and refreshes recent messages, permissions and questions for sessions that changed.
@@ -106,11 +134,16 @@ The server sends changes to the page over Server-Sent Events. Opening a session 
   - **tmux:** not supported yet.
 
   macOS may ask once for permission to control Terminal or iTerm2. The list of running sessions is undocumented too.
-- **OpenCode uses the experimental V2 API** (tested with 2.6.4). The live view uses the latest 16 messages plus the latest prompt. Replay and Patterns page through history, which can take time on large projects. Background command details depend on the jobs reported by the service. There is no offline database reader or terminal focus for OpenCode.
+- **OpenCode uses the experimental V2 API** (tested with 2.6.4). The live view uses the latest 16 messages plus the latest prompt. Replay and Patterns page through history, which can take time on large projects. Background command details depend on the jobs reported by the service. Session and run reports, Toolbox statistics, offline database access and terminal focus are unavailable for OpenCode.
 - **Codex support is basic.** Codex sessions are listed and followed live, but helpers, background commands and Patterns are available for Claude Code and OpenCode only.
 - **Tested on macOS.** Linux should work (Node 20+ watches folders recursively there too); Windows is untested.
 - **A background command counts as awaited for its first 30 minutes.** A test suite and a dev server look the same in a transcript.
-- **Long sessions:** replay reads the last 40 MB of each Claude Code or Codex transcript. OpenCode history is read in pages from the local service.
+- **Long sessions:** replay reads the last 40 MB of each Claude Code or Codex transcript. Truncated histories show runs but no session totals. OpenCode history is read in pages from the local service.
+- **Only exact numbers.** Patchbay shows what the transcripts record and what their timestamps measure, nothing estimated. So:
+  - **Cost:** only as Claude Code recorded it, when its process last exited. A session still open shows the cost of its work up to then, says how many responses came since, and gives no cost per run. It's the API-price cost, not your subscription bill.
+  - **Tokens:** those of the agents' responses. The checks of auto mode and the compactions are not in transcripts.
+  - **Time:** from a call to its answer, approval included. What the model does between calls is not named.
+- **Older Claude Code versions** may not record costs, hooks, approvals or compactions. Patchbay then shows what is there and leaves the rest out.
 
 ## Development
 

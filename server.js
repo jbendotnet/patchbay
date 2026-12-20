@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { Worker } = require('worker_threads');
+const { serverLabel, stopName } = require('./patterns.js');
 const { execFile } = require('child_process');
 const oc = require('./opencode');
 const { clip, oneLine, toolLine } = require('./format');
@@ -36,7 +37,10 @@ const now = () => Date.now();
 
 const blankAgent = id => ({ id, engine: 'claude', kind: 'session', parentId: null, sid: null, title: '', cwd: '', model: '',
   status: 'idle', activity: '', activityDesc: false, lastTs: 0, tools: 0, ctx: 0, out: 0,
-  agentType: '', toolUseId: null, origin: '', lastText: '', lastError: '', background: {}, events: [], _msgId: null, _msgOut: 0 });
+  agentType: '', toolUseId: null, origin: '', lastText: '', lastError: '', background: {}, events: [],
+  // Numbers for the session's vitals: tokens, the context size at which it compacts on its own, cache misses,
+  // what was loaded at startup, the cost Claude Code recorded (null until a process of it exits).
+  tok: { in: 0, cr: 0, cw: 0, out: 0 }, ctxMax: 0, compactions: 0, misses: 0, start: null, cost: null, effort: '' });
 function ensureAgent(id, init = {}) {
   let a = agents.get(id);
   if (!a) { a = blankAgent(id); agents.set(id, a); }
@@ -53,8 +57,11 @@ const pendEv = new Map();
 let timer = null;
 const kick = () => { timer ||= setTimeout(flush, 40); };
 function touch(a) { if (a._quiet) return; dirty.add(a.id); kick(); }
+// Kinds only the history needs (the replay lanes and the report): too many for the live window.
+const HISTORY_ONLY = new Set(['use', 'hook', 'turn', 'miss', 'cost']);
 function pushEv(a, e) {
   if (a._quiet) { a.events.push(e); return; }
+  if (HISTORY_ONLY.has(e.k)) return;
   if (e.k === 'text') a.lastText = oneLine(e.s, 240);
   if (e.k === 'err') a.lastError = oneLine(e.s, 240);
   a.events.push(e);
@@ -116,6 +123,49 @@ function setStatus(a, status, activity) {
   touch(a);
 }
 
+const skillKey = s => String(s || '').split(':').pop(); // a plugin's skill is plugin:name
+// What a session loads before your first word: tool definitions, skill list, MCP instructions, memory files. Counted, not sized.
+function startShape(a, shape) {
+  if (!shape || a.start?.tools) return;
+  const tools = {};
+  for (const t of shape.tools || []) { const g = /^mcp__(.+?)__/.exec(t.name || '')?.[1] || 'built-in'; tools[g] = (tools[g] || 0) + 1; }
+  a.start = { ...a.start, tools };
+}
+function attachment(a, x, ts) {
+  const st = () => (a.start ||= {});
+  switch (x.type) {
+    case 'hook_stopped_continuation': pushEv(a, { t: ts, k: 'sys', s: `Stopped by a hook: ${x.message || ''}` }); setStatus(a, 'idle', ''); break;
+    case 'hook_success': case 'hook_non_blocking_error': case 'hook_blocking_error': case 'hook_cancelled':
+      pushEv(a, { t: ts, k: 'hook', s: x.hookName || x.hookEvent || 'Hook', cmd: oneLine(x.command, 200), ms: x.durationMs || 0, ok: x.type === 'hook_success' && !x.exitCode });
+      break;
+    case 'skill_listing': if (x.isInitial !== false) { st().skills = x.skillCount || (x.names || []).length; touch(a); } break;
+    case 'mcp_instructions_delta': for (const n of x.addedNames || []) (st().mcp ||= {})[n] = 1; break;
+    case 'deferred_tools_delta': st().deferred = Math.max(0, (st().deferred || 0) + (x.addedNames || []).length - (x.removedNames || []).length); break;
+    case 'instructions': for (const f of x.files || []) (st().memory ||= {})[f.path || f.type || 'memory'] = 1; break;
+    case 'nested_memory': if (x.content?.content) (st().memory ||= {})[x.content.path || x.path || 'memory'] = 1; break;
+    case 'edited_text_file': {
+      const f = String(x.filename || ''), last = a._uedit;
+      if (f && !(last && last.f === f && ts - last.t < 60e3)) pushEv(a, { t: ts, k: 'uedit', s: f });
+      a._uedit = { f, t: ts };
+      break;
+    }
+  }
+}
+// A skill's text arrives as a hidden message, after the Skill call that asked for it, or after your slash command.
+function skillLoaded(a, c, ts) {
+  const text = typeof c === 'string' ? c : Array.isArray(c) ? c.map(b => b?.text || '').join('\n') : '';
+  const m = /^Base directory for this skill: (.+)/.exec(text);
+  if (!m) return;
+  const name = path.basename(m[1].trim());
+  if (!a._skillAsked && a._slash && skillKey(a._slash) === name) {
+    const id = `slash:${ts}:${name}`;
+    pushEv(a, { t: ts, k: 'tool', id, n: 'Skill', s: a._slash, via: 'you' });
+    pushEv(a, { t: ts, k: 'tres', id, ok: true, s: 'Loaded by your slash command' });
+  }
+  a._skillAsked = false; a._slash = null;
+  pushEv(a, { t: ts, k: 'skill', s: name });
+}
+
 function parseClaude(a, d) {
   const t = d.timestamp ? Date.parse(d.timestamp) : 0;
   if (t > a.lastTs) a.lastTs = t;
@@ -126,27 +176,54 @@ function parseClaude(a, d) {
   switch (d.type) {
     case 'ai-title': case 'custom-title': a.title = d.aiTitle || d.customTitle || a.title; touch(a); break;
     case 'summary': if (!a.title) { a.title = d.summary; touch(a); } break;
-    case 'call-started': { const l = toolLine(d.name, d.input); setStatus(a, 'working', `${d.name}: ${l.s}`); a.activityDesc = !!l.desc; break; }
+    case 'call-started': { const l = toolLine(d.name, d.input); pushEv(a, { t: ts, k: 'go', id: d.toolUseId }); setStatus(a, 'working', `${d.name}: ${l.s}`); a.activityDesc = !!l.desc; break; }
+    case 'cost-state': {
+      // Written when a Claude Code process exits (no timestamp), cumulative for that process: keep the last per process.
+      const models = {};
+      for (const [m, u] of Object.entries(d.modelUsage || {})) if (u?.costUSD) models[m] = u.costUSD;
+      (a._costs ||= {})[d.startTime || 0] = { usd: +d.totalCostUSD || 0, models, api: +d.totalAPIDuration || 0, tool: +d.totalToolDuration || 0 };
+      a.cost = Object.values(a._costs).reduce((n, c) => n + c.usd, 0);
+      pushEv(a, { t: a.lastTs || ts, k: 'cost' });
+      touch(a); break;
+    }
+    case 'pr-link':
+      if (d.prUrl && !(a._prs ||= new Set()).has(d.prUrl)) { a._prs.add(d.prUrl); pushEv(a, { t: ts, k: 'pr', n: d.prNumber, url: String(d.prUrl), s: `Opened pull request #${d.prNumber}` }); }
+      break;
+    case 'permission-mode': a.pmode = d.permissionMode || a.pmode; break;
+    case 'api-request': { const e = d.params?.output_config?.effort; if (e && e !== a.effort) { a.effort = e; touch(a); } break; }
+    case 'api-request-shape': startShape(a, d.shape); break;
     case 'queue-operation':
       if (d.operation === 'enqueue' && typeof d.content === 'string' && d.content.includes('<task-notification>')) bgNotice(a, d.content, ts);
       break;
-    case 'attachment':
-      if (d.attachment?.type === 'hook_stopped_continuation') { pushEv(a, { t: ts, k: 'sys', s: `Stopped by a hook: ${d.attachment.message || ''}` }); setStatus(a, 'idle', ''); }
-      break;
+    case 'attachment': attachment(a, d.attachment || {}, ts); break;
     case 'system':
-      if (d.subtype === 'turn_duration') setStatus(a, 'idle', '');
-      else if (d.subtype === 'compact_boundary') pushEv(a, { t: ts, k: 'sys', s: 'Context compacted' });
-      else if (d.subtype === 'api_error') pushEv(a, { t: ts, k: 'err', s: oneLine(d.content || d.error?.message || 'API error', 400) });
+      if (d.subtype === 'turn_duration') { pushEv(a, { t: ts, k: 'turn', ms: d.durationMs }); setStatus(a, 'idle', ''); }
+      else if (d.subtype === 'compact_boundary') {
+        const c = d.compactMetadata || {};
+        a.compactions++;
+        if (c.trigger === 'auto' && c.preTokens > a.ctxMax) a.ctxMax = c.preTokens;
+        pushEv(a, { t: ts, k: 'sys', s: 'Context compacted', cmp: { pre: c.preTokens || 0, post: c.postTokens || 0, trig: c.trigger || '', ms: c.durationMs || 0 } });
+        touch(a);
+      } else if (d.subtype === 'api_error') pushEv(a, { t: ts, k: 'err', s: oneLine(d.content || d.error?.message || 'API error', 400), ...(d.retryAttempt ? { retry: d.retryAttempt, max: d.maxRetries } : {}) });
+      else if (d.subtype === 'stop_hook_summary') {
+        // With several Stop hooks and an error, the record does not say which one failed: ok is then unknown (null).
+        const hs = d.hookInfos || [], failed = (d.hookErrors || []).length > 0;
+        for (const h of hs) pushEv(a, { t: ts, k: 'hook', s: stopName(h.command), cmd: oneLine(h.command, 200), ms: h.durationMs || 0, ok: !failed ? true : hs.length === 1 ? false : null });
+      }
+      else if (d.subtype === 'model_refusal_fallback') pushEv(a, { t: ts, k: 'sys', s: `${d.originalModel || 'The model'} declined, ${d.fallbackModel || 'another model'} took over` });
       break;
     case 'user': {
-      if (d.isMeta) break;
+      if (d.isMeta) { skillLoaded(a, d.message?.content, ts); break; }
       const c = d.message?.content;
       const blocks = typeof c === 'string' ? [{ type: 'text', text: c }] : Array.isArray(c) ? c : [];
       for (const b of blocks) {
         if (b.type === 'tool_result') {
           const text = blockText(b.content), r = d.toolUseResult;
           const task = (r && typeof r === 'object' && (r.backgroundTaskId || r.taskId)) || (/running in background with ID: (\w+)|\(task (\w+)/.exec(text) || []).slice(1).find(Boolean);
-          pushEv(a, { t: ts, k: 'tres', id: b.tool_use_id, ok: !b.is_error, s: clip(text, 1500), ...(task ? { task } : {}) });
+          const pd = d.permissionDecision || {}, deny = d.toolDenialKind || (pd.decision === 'reject' ? 'rejected' : '');
+          const by = pd.source ? (String(pd.source).startsWith('user') ? 'you' : pd.reasonType || 'settings') : '';
+          pushEv(a, { t: ts, k: 'tres', id: b.tool_use_id, ok: !b.is_error, s: clip(text, 1500), ...(task ? { task } : {}),
+            ...(by ? { by } : {}), ...(deny ? { deny, ...(pd.classifierCategory ? { cat: pd.classifierCategory } : {}) } : {}) });
           const bg = a.background[b.tool_use_id];
           if (bg && (b.is_error || !task)) delete a.background[b.tool_use_id]; else if (bg) bg.task = task;
           // A background command the agent stopped is over, whether or not a notice follows.
@@ -155,6 +232,9 @@ function parseClaude(a, d) {
           const sub = !a._quiet && agents.get(subByTool.get(b.tool_use_id));
           if (sub && sub.status !== 'done') setStatus(sub, 'done', '');
           setStatus(a, 'working', 'thinking');
+        } else if (b.type === 'text' && b.text && /<command-name>/.test(b.text)) {
+          const cmd = /<command-name>\/?([^<\s]+)<\/command-name>/.exec(b.text)?.[1];
+          if (cmd) a._slash = cmd;
         } else if (b.type === 'text' && b.text && !isNoise(b.text)) {
           if (b.text.includes('<task-notification>')) bgNotice(a, b.text, ts);
           if (b.text.startsWith('[Request interrupted')) { pushEv(a, { t: ts, k: 'sys', s: 'Interrupted' }); setStatus(a, 'idle', ''); continue; }
@@ -171,8 +251,19 @@ function parseClaude(a, d) {
       const u = m.usage;
       if (u) {
         a.ctx = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
-        if (m.id !== a._msgId) { a._msgId = m.id; a._msgOut = 0; }
-        a.out += Math.max(0, (u.output_tokens || 0) - a._msgOut); a._msgOut = Math.max(a._msgOut, u.output_tokens || 0);
+        // One response is written as one line per content block, each repeating its usage: count it once.
+        const key = m.id || `${ts}:${a.ctx}`, msgs = (a._msgs ||= new Map());
+        let rec = msgs.get(key);
+        if (!rec) {
+          a.tok.in += u.input_tokens || 0; a.tok.cr += u.cache_read_input_tokens || 0; a.tok.cw += u.cache_creation_input_tokens || 0;
+          rec = { out: 0, use: { t: ts, k: 'use', c: a.ctx, m: m.model || a.model, o: 0 } };
+          msgs.set(key, rec);
+          pushEv(a, rec.use);
+          const miss = m.diagnostics?.cache_miss_reason;
+          if (miss?.cache_missed_input_tokens) { a.misses++; pushEv(a, { t: ts, k: 'miss', why: miss.type || '', n: miss.cache_missed_input_tokens }); }
+        }
+        const dOut = Math.max(0, (u.output_tokens || 0) - rec.out);
+        a.out += dOut; a.tok.out += dOut; rec.out = Math.max(rec.out, u.output_tokens || 0); rec.use.o += dOut;
       }
       let tool = false;
       for (const b of m.content || []) {
@@ -190,6 +281,7 @@ function parseClaude(a, d) {
           if (bg) a.background[b.id] = { id: b.id, n: b.name, s: l.s, d: l.d || '', t: ts };
           if (target && STOPPERS.test(b.name)) (a._stops ||= new Map()).set(b.id, target);
           if (b.name === 'SubagentHandback' && a.kind === 'subagent') a._finished = true;
+          if (b.name === 'Skill') a._skillAsked = true;
           const asks = b.name === 'AskUserQuestion' || b.name === 'ExitPlanMode';
           setStatus(a, asks ? 'waiting' : 'working', `${b.name}: ${l.s}`);
           a.activityDesc = !!l.desc;
@@ -470,20 +562,33 @@ async function showTerminal(id) {
 
 // ---------- history: a session's full transcript, rebuilt on demand ----------
 const HISTORY_MAX = 40 * 1024 * 1024;
-function fullEvents(id) {
+// One full read serves both the history and the report, until the transcript grows.
+const parsed = new Map(); // agent id -> { size, tmp }
+function parseFull(id) {
   const file = agentFile.get(id), info = file && files.get(file);
-  if (!info) return agents.get(id)?.events || [];
-  let buf;
+  if (!info) return null;
+  let size, buf;
+  try { size = fs.statSync(file).size; } catch { return null; }
+  const hit = parsed.get(id);
+  if (hit?.size === size) return hit.tmp;
   try {
-    const size = fs.statSync(file).size, start = Math.max(0, size - HISTORY_MAX), fd = fs.openSync(file, 'r');
+    const start = Math.max(0, size - HISTORY_MAX), fd = fs.openSync(file, 'r');
     buf = Buffer.alloc(size - start);
     try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
-  } catch { return agents.get(id)?.events || []; }
-  const tmp = { ...blankAgent(id), kind: agents.get(id)?.kind || 'session', _quiet: true };
+  } catch { return null; }
+  const tmp = { ...blankAgent(id), tok: { in: 0, cr: 0, cw: 0, out: 0 }, kind: agents.get(id)?.kind || 'session', _quiet: true };
   const parse = info.engine === 'claude' ? parseClaude : parseCodex;
   for (const l of buf.toString('utf8').split('\n')) { if (!l) continue; let d; try { d = JSON.parse(l); } catch { continue; } parse(tmp, d); }
-  // Slimmer than live events: history can span thousands of steps.
-  return tmp.events.filter(e => e.k !== 'think').map(e => ({ ...e, s: clip(e.s, e.k === 'text' || e.k === 'user' ? 3000 : e.k === 'tres' ? 400 : 600), ...(e.d ? { d: clip(e.d, 600) } : {}) }));
+  // Kept as the page receives it: no thinking, long texts cut. A cached session then weighs little.
+  tmp.events = tmp.events.filter(e => e.k !== 'think').map(e => ({ ...e, ...(typeof e.s === 'string' ? { s: clip(e.s, e.k === 'text' || e.k === 'user' ? 3000 : e.k === 'tres' ? 400 : 600) } : {}), ...(e.d ? { d: clip(e.d, 600) } : {}) }));
+  parsed.delete(id); parsed.set(id, { size, tmp });
+  if (parsed.size > 24) parsed.delete(parsed.keys().next().value); // the oldest read
+  return tmp;
+}
+function fullEvents(id) {
+  const tmp = parseFull(id);
+  if (!tmp) return agents.get(id)?.events || [];
+  return tmp.events;
 }
 async function history(id, provider = openCode) {
   const list = [...agents.values()].filter(a => a.id === id || a.id.startsWith(`${id}/`));
@@ -522,6 +627,128 @@ async function history(id, provider = openCode) {
   }
   return { agents: list.filter(a => events[a.id]).map(({ id, engine, title, kind, parentId, agentType, toolUseId, model }) => ({ id, engine, title, kind, parentId, agentType, toolUseId, model })),
     events, warning };
+}
+
+// ---------- report: a session's numbers, per run and in total (GET /api/report/:id, documented in the README) ----------
+const isRunStart = e => e.k === 'user' && !/^\s*(<(task-notification|agent-message|system-reminder)|\[SYSTEM NOTIFICATION)/.test(e.s);
+const median = xs => { if (!xs.length) return 0; const s = [...xs].sort((x, y) => x - y); return s[s.length >> 1]; };
+// Merged intervals, and their total length.
+function merge(iv) {
+  const out = [];
+  for (const [a, b] of [...iv].sort((x, y) => x[0] - y[0])) { const l = out[out.length - 1]; if (l && a <= l[1]) l[1] = Math.max(l[1], b); else out.push([a, b]); }
+  return out;
+}
+const spanOfEvents = evs => { const t = evs.map(e => e.t).filter(Boolean); return t.length ? [Math.min(...t), Math.max(...t)] : [0, 0]; };
+const spanOf = iv => merge(iv).reduce((n, [a, b]) => n + b - a, 0);
+// Measured times in a stretch of a lead's work: tool calls open (from the call to its result), helpers at work
+// (from each helper's own first to last line: helpers started in the background return their call at once),
+// your answers awaited, hooks running. Nothing is inferred: the rest of the time is left unnamed.
+function runTimes(evs, t0, t1, helperSpans = []) {
+  const res = new Map(), iv = { tools: [], helpers: [], answers: [] };
+  for (const e of evs) if (e.k === 'tres') res.set(e.id, e);
+  for (const e of evs) {
+    if (e.k !== 'tool' || e.t < t0 || e.t > t1) continue;
+    const r = res.get(e.id);
+    if (!r || r.t > t1) continue; // no result in this stretch: its length is not known
+    const cat = e.n === 'Agent' || e.n === 'Task' ? 'helpers' : e.n === 'AskUserQuestion' || e.n === 'ExitPlanMode' ? 'answers' : 'tools';
+    if (r.t > e.t) iv[cat].push([e.t, r.t]);
+  }
+  for (const [a, b] of helperSpans) if (b > t0 && a < t1) iv.helpers.push([Math.max(a, t0), Math.min(b, t1)]);
+  return { span: t1 - t0, toolCalls: spanOf(iv.tools), helpers: spanOf(iv.helpers), answers: spanOf(iv.answers),
+    hooks: evs.filter(e => e.k === 'hook' && e.t >= t0 && e.t <= t1).reduce((n, e) => n + e.ms, 0) };
+}
+// The report's sections for one stretch of work, the whole session or one run: the lead's events in it and the helpers it started.
+function sections(id, evs, crew, t0, t1) {
+  const allEvs = [...evs.map(e => ({ e, who: id })), ...crew.flatMap(x => x.p.events.map(e => ({ e, who: x.live.id })))];
+  const leadUses = evs.filter(e => e.k === 'use');
+  const misses = allEvs.filter(x => x.e.k === 'miss').map(x => x.e), why = {};
+  for (const m of misses) why[m.why] = (why[m.why] || 0) + 1;
+
+  const toolById = new Map(allEvs.filter(x => x.e.k === 'tool').map(x => [x.e.id, x.e]));
+  const goById = new Map(allEvs.filter(x => x.e.k === 'go').map(x => [x.e.id, x.e.t]));
+  const decided = {}, blocked = [];
+  for (const { e } of allEvs) if (e.k === 'tres') {
+    // Answering a question or a plan is not approving a call.
+    const asked = /^(AskUserQuestion|ExitPlanMode)$/.test(toolById.get(e.id)?.n || '');
+    if (e.by) { const k = asked ? 'answered' : e.by; decided[k] = (decided[k] || 0) + 1; }
+    if (e.deny) blocked.push({ t: e.t, tool: toolById.get(e.id)?.n || '', what: toolById.get(e.id)?.s || '', why: e.deny, ...(e.cat ? { cat: e.cat } : {}) });
+  }
+
+  const skills = {}, mcp = {}, hooks = {};
+  const resById = new Map(allEvs.filter(x => x.e.k === 'tres').map(x => [x.e.id, x.e]));
+  for (const { e } of allEvs) {
+    // A plugin's skill is called plugin:name, and its folder is just name.
+    if (e.k === 'tool' && e.n === 'Skill') { const s = skills[skillKey(e.s)] ||= { name: e.s, calls: 0, by: e.via === 'you' ? 'you' : 'agent' }; s.calls++; s.name = e.s; }
+    if (e.k === 'tool' && e.n.startsWith('mcp__')) {
+      const [, server, tool] = /^mcp__(.+?)__(.*)$/.exec(e.n) || [, e.n, ''], r = resById.get(e.id);
+      const s = mcp[server] ||= { server, calls: 0, errors: 0, fromCall: [], fromStart: [], tools: {} };
+      s.calls++; s.tools[tool] = (s.tools[tool] || 0) + 1;
+      if (r) { if (!r.ok) s.errors++; s.fromCall.push(r.t - e.t); if (goById.has(e.id)) s.fromStart.push(r.t - goById.get(e.id)); }
+    }
+    if (e.k === 'hook') { const h = hooks[e.s] ||= { name: e.s, runs: 0, failed: 0, unknown: 0, ms: [] }; h.runs++; h.ms.push(e.ms); if (e.ok === false) h.failed++; if (e.ok === null) h.unknown++; }
+  }
+  const helpers = crew.map(({ live, p }) => {
+    const t = p.events.map(e => e.t).filter(Boolean);
+    return { id: live.id, title: live.title, type: live.agentType || 'general-purpose', model: p.model || live.model, ms: t.length ? Math.max(...t) - Math.min(...t) : 0,
+      actions: p.tools, tokens: { in: p.tok.in + p.tok.cr + p.tok.cw, out: p.tok.out } };
+  });
+  return {
+    cache: { misses: misses.length, tokensMissed: misses.reduce((n, m) => n + m.n, 0), reasons: why },
+    context: { first: leadUses[0]?.c || null, largest: Math.max(0, ...leadUses.map(e => e.c)), compactions: evs.filter(e => e.cmp).map(e => ({ t: e.t, ...e.cmp })) },
+    time: { turns: evs.filter(e => e.k === 'turn').reduce((n, e) => n + (e.ms || 0), 0), ...runTimes(evs, t0, t1, crew.map(x => spanOfEvents(x.p.events))) },
+    decisions: { ...decided, blocked },
+    extensions: {
+      skills: Object.values(skills),
+      // A call can wait for others before it starts. When every call's start is recorded, time it from there.
+      mcp: Object.values(mcp).map(s => { const started = s.fromStart.length && s.fromStart.length === s.fromCall.length;
+        return { server: s.server, label: serverLabel(s.server, Object.keys(s.tools)), calls: s.calls, errors: s.errors, medianMs: median(started ? s.fromStart : s.fromCall), timedFrom: started ? 'start' : 'call', tools: s.tools }; }).sort((x, y) => y.calls - x.calls),
+      hooks: Object.values(hooks).map(h => ({ name: h.name, runs: h.runs, failed: h.failed, failedUnknown: h.unknown, medianMs: median(h.ms), maxMs: Math.max(0, ...h.ms), totalMs: h.ms.reduce((n, x) => n + x, 0) })).sort((x, y) => y.totalMs - x.totalMs),
+      helpers,
+    },
+    results: { prs: evs.filter(e => e.k === 'pr').map(e => ({ t: e.t, number: e.n, url: e.url })), filesChangedOutside: evs.filter(e => e.k === 'uedit').map(e => ({ t: e.t, file: e.s })) },
+    retries: allEvs.filter(x => x.e.retry).length,
+  };
+}
+// Only what the transcripts record or what is measured from their timestamps. Totals are left out when the history was cut.
+function report(id) {
+  if (!agents.has(id) || id.startsWith('o:')) return null;
+  const team = [...agents.values()].filter(a => a.id === id || a.id.startsWith(`${id}/`));
+  const full = team.map(a => ({ live: a, p: parseFull(a.id) || { ...a, events: a.events } }));
+  const L = full.find(x => x.live.id === id).p, evs = L.events, crewAll = full.filter(x => x.live.id !== id);
+  const leadUses = evs.filter(e => e.k === 'use');
+
+  // Runs, cut the way the page cuts them: one per prompt you sent. A run read from its prompt on is complete, so each has its own sections, cost aside.
+  const starts = evs.filter(isRunStart);
+  const runs = starts.map((u, i) => {
+    const next = starts[i + 1]?.t ?? Infinity, mine = evs.filter(e => e.t >= u.t && e.t < next);
+    const crew = crewAll.filter(x => x.p.events[0] && x.p.events[0].t >= u.t && x.p.events[0].t < next);
+    const t1 = Math.max(u.t + 1000, ...mine.map(e => e.t), ...crew.map(x => x.p.events[x.p.events.length - 1].t));
+    const us = [...mine, ...crew.flatMap(x => x.p.events)].filter(e => e.k === 'use');
+    return { i, t0: u.t, t1, prompt: oneLine(u.s, 200), actions: mine.filter(e => e.k === 'tool').length + crew.reduce((n, x) => n + x.p.events.filter(e => e.k === 'tool').length, 0),
+      helpers: crew.length, tokens: { in: us.reduce((n, e) => n + e.c, 0), out: us.reduce((n, e) => n + e.o, 0) }, ...sections(id, mine, crew, u.t, t1) };
+  });
+  let historyCut = false;
+  try { historyCut = fs.statSync(agentFile.get(id)).size > HISTORY_MAX; } catch {}
+  const head = { id, title: agents.get(id).title, cwd: L.cwd, model: L.model, effort: L.effort || null, started: evs[0]?.t || null, last: evs[evs.length - 1]?.t || null, contextNow: leadUses[leadUses.length - 1]?.c || null };
+  if (historyCut) return { ...head, historyCut, runs };
+
+  // Cost and time, as Claude Code recorded them when its process last exited; responses since are not in them.
+  const procs = Object.values(L._costs || {}), lastCost = evs.filter(e => e.k === 'cost').pop()?.t ?? null, byModel = {};
+  for (const c of procs) for (const [m, usd] of Object.entries(c.models)) byModel[m] = (byModel[m] || 0) + usd;
+  const uses = full.flatMap(x => x.p.events).filter(e => e.k === 'use');
+  const cost = procs.length ? { usd: procs.reduce((n, c) => n + c.usd, 0), byModel, recordedAt: lastCost, responsesSince: uses.filter(u => u.t > lastCost).length,
+    apiMs: procs.reduce((n, c) => n + c.api, 0), toolMs: procs.reduce((n, c) => n + c.tool, 0) } : null;
+
+  const tok = full.reduce((o, x) => { for (const k in o) o[k] += x.p.tok?.[k] || 0; return o; }, { in: 0, cr: 0, cw: 0, out: 0 });
+  const st = L.start || {};
+  return {
+    ...head, historyCut,
+    cost,
+    tokens: { input: tok.in, cacheRead: tok.cr, cacheWrite: tok.cw, output: tok.out },
+    startup: { skills: st.skills ?? null, tools: st.tools || null, mcpServers: Object.keys(st.mcp || {}), memoryFiles: Object.keys(st.memory || {}), deferredTools: st.deferred ?? null },
+    ...sections(id, evs, crewAll, evs[0]?.t || 0, evs[evs.length - 1]?.t || 0),
+    runs,
+  };
 }
 
 // ---------- patterns: work your agents keep redoing, from weeks of history (see patterns.js) ----------
@@ -624,6 +851,8 @@ function route(req, res) {
     return loadSession(id).then(ok => ok ? send(res, 200, summary(agents.get(id))) : send(res, 404, { error: 'This session is no longer on this computer.' }),
       () => send(res, 503, { error: 'Could not load the OpenCode session.' }));
   }
+  const rp = p.match(/^\/api\/report\/(.+)$/);
+  if (rp) { const r = report(decodeURIComponent(rp[1])); return r ? send(res, 200, r) : send(res, 404, { error: 'Session not found.' }); }
   const h = p.match(/^\/api\/history\/(.+)$/);
   if (h) {
     const id = decodeURIComponent(h[1]);
@@ -687,4 +916,5 @@ function start() {
 
 if (require.main === module) start();
 module.exports = { parseClaude, parseCodex, ensureAgent, agents, toolOwner, blankAgent, readRegistry, pickFolder, hostOf, PICK_TAB,
+  report, runTimes, serverLabel, readNew,
   publishOpenCode, unavailableOpenCode, history, loadSession, getPatterns, connectionChanged };
