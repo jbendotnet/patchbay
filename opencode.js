@@ -74,7 +74,7 @@ function parseOpenCode(messages) {
       const call = { t: time.ran || time.created, k: 'tool', id, n, ...toolLine(n, input) };
       if (n === 'Read') call.path = input.path ?? input.filePath ?? input.file_path;
       events.push(call);
-      if (shellID) { call.bg = true; call.callId = part.id; }
+      if (shellID) call.bg = true;
       if (name === 'subagent' && state.metadata?.sessionID) call.child = state.metadata.sessionID;
       if (state.status === 'running') continue;
       const ok = state.status === 'completed' && !state.metadata?.exit;

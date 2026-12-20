@@ -120,13 +120,18 @@ assert.equal(x.status, 'idle');
   assert.equal(r.corrections.length, 1); assert.equal(r.corrections[0].total, 3); assert.equal(r.corrections[0].items[0].prev, 'I used the old API.');
   assert.equal(r.failures.length, 1, 'one repeated error; the permission refusals are not failures');
   assert.equal(r.failures[0].sessions, 3); assert.deepEqual(r.failures[0].cmds, ['grep']);
-  const extra = require('./patterns').openCodeSession([{ id: 'extra', location: { directory: '/project' } }], [{ k: 'user', s: 'hello', t: 1 }]);
+  const extra = require('./patterns').openCodeSession([{ id: 'extra', location: { directory: '/Users/x/proj' } }], [{ k: 'user', s: 'hello', t: 1 }]);
   const mixed = scan({ root, days: 1 }, [extra]);
   assert.equal(mixed.scanned.sessions, 4);
+  for (const section of ['relearn', 'corrections', 'failures']) {
+    assert.strictEqual(r[section][0].hasOpenCode, false);
+    assert.strictEqual(mixed[section][0].hasOpenCode, true);
+  }
   assert.deepEqual(mixed.claudeOnly.sources, r.sources);
   assert.deepEqual(mixed.claudeOnly.failures, r.failures);
   assert.deepEqual(mixed.toolbox, r.toolbox);
   const T = r.toolbox;
+  assert.deepEqual(T.cost.top.map(s => s.sid).sort(), ['c:s0', 'c:s1', 'c:s2']);
   assert.equal(T.cost.total, 4.5); assert.equal(T.cost.projects[0].sessions, 3);
   assert.deepEqual(T.mcp.map(m => [m.label, m.calls, m.errors, m.medianMs]), [['ZohoMCP', 3, 1, 4000]]);
   assert.deepEqual(T.skills.map(x => [x.name, x.calls, x.sessions]), [['plug:review', 3, 3]]);
@@ -374,22 +379,20 @@ async function testOpenCode() {
     assert.equal(sessions[0].runs[0].reads, 3);
   }
 
-  // Overlapping live windows and a reconnect count each tool once, even after it scrolls away.
+  // A live window cannot establish a session total, even after reconnecting.
   {
     const messages = Array.from({ length: 16 }, (_, i) => ({ type: 'shell', id: String(i), command: 'ls', time: { created: i + 2 } }));
     const request = async path => ({ data: path.includes('type=user') ? [user] : messages.slice(-16).reverse() });
     publishOpenCode(await readAgent(session, false, [], request));
     const a = agents.get(helper.id);
-    assert.equal(a.tools, 16);
+    assert.strictEqual(a.tools, null);
     messages.push({ type: 'idle', time: { created: 18 } });
     publishOpenCode(await readAgent(session, false, [], request));
-    assert.equal(a.tools, 16);
     publishOpenCode(buildAgent(session), true);
     publishOpenCode(await readAgent(session, false, [], request));
     assert.equal(a.events.filter(e => e.k === 'tool').length, 15);
     assert.equal(a.events[0].s, user.text);
-    assert.equal(a.tools, 16);
-    assert.equal(a._toolIds.size, 15);
+    assert.strictEqual(a.tools, null);
   }
 
   // The prompt survives the event cap, even when one message contains hundreds of tools.

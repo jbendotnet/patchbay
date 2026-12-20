@@ -183,10 +183,10 @@ function firstTs(file) {
   return m ? Date.parse(m[1]) : NaN;
 }
 
-function instructionTime(cwd, list) {
+function instructionTime(cwd, hasOpenCode) {
   let m = 0;
   const files = ['CLAUDE.md', '.claude/CLAUDE.md'];
-  if (list.some(s => s.engine === 'opencode')) files.push('AGENTS.md');
+  if (hasOpenCode) files.push('AGENTS.md');
   for (const f of files) { try { m = Math.max(m, fs.statSync(path.join(cwd, f)).mtimeMs); } catch {} }
   return m || null;
 }
@@ -204,6 +204,7 @@ function analyze(sessions, mdTime = instructionTime) {
   const relearn = [], corrections = [], failures = [];
   for (const [cwd, list] of byProj) {
     const name = path.basename(cwd) || cwd;
+    const hasOpenCode = list.some(s => s.engine === 'opencode');
 
     // Re-learning: scans you asked for, and sessions that opened with a burst of reading.
     const scans = [], explores = [], seen = new Map();
@@ -215,8 +216,8 @@ function analyze(sessions, mdTime = instructionTime) {
     }
     const files = [...seen].filter(([, n]) => n >= 3).sort((a, b) => b[1] - a[1]).slice(0, 8);
     if (scans.length >= 2 || (explores.length >= 3 && files.length)) {
-      const md = mdTime(cwd, list);
-      const p = { cwd, name, sessions: new Set([...scans, ...explores].map(e => e.sid)).size, minutes: Math.round(scans.reduce((n, e) => n + e.min, 0)),
+      const md = mdTime(cwd, hasOpenCode);
+      const p = { cwd, name, hasOpenCode, sessions: new Set([...scans, ...explores].map(e => e.sid)).size, minutes: Math.round(scans.reduce((n, e) => n + e.min, 0)),
         actions: scans.reduce((n, e) => n + e.actions, 0), scans: newest(scans), explores: newest(explores), files, instructionsMtime: md };
       if (md) {
         const side = after => list.filter(s => (s.runs[0].t0 >= md) === after).map(s => s.runs[0].reads);
@@ -241,7 +242,7 @@ function analyze(sessions, mdTime = instructionTime) {
         if (last && r.t0 - last.t < 120e3) Object.assign(last, item, { prev: last.prev }); else items.push(last = item);
       });
     }
-    if (items.length >= 3) corrections.push({ cwd, name, total: items.length, followups, items: newest(items) });
+    if (items.length >= 3) corrections.push({ cwd, name, hasOpenCode, total: items.length, followups, items: newest(items) });
 
     // Failures: the same error coming back in several sessions, whatever command hit it (compound commands hide which part failed).
     const groups = new Map();
@@ -256,7 +257,7 @@ function analyze(sessions, mdTime = instructionTime) {
     }
     for (const g of groups.values()) if (g.sids.size >= 3 || (g.sids.size >= 2 && g.items.length >= 5)) {
       const items = newest(g.items);
-      failures.push({ cwd, name, cmds: [...new Set(items.map(x => x.cmd.split(' ')[0]))].slice(0, 4), error: items[0].error, sessions: g.sids.size, times: g.items.length, items });
+      failures.push({ cwd, name, hasOpenCode, cmds: [...new Set(items.map(x => x.cmd.split(' ')[0]))].slice(0, 4), error: items[0].error, sessions: g.sids.size, times: g.items.length, items });
     }
   }
 
@@ -364,7 +365,7 @@ function toolbox(sessions) {
     for (const [k, tools] of Object.entries(tb.servers)) servers[k] = tools;
     if (tb.listing && last > listingT) { listing = tb.listing; listingT = last; }
     const usd = Object.values(tb.procs).reduce((n, x) => n + x, 0);
-    if (usd) { const p = projects[s.cwd] ||= { cwd: s.cwd, name, usd: 0, sessions: 0 }; p.usd += usd; p.sessions++; costly.push({ sid: 'c:' + s.sid, title: s.title, name, usd, t: s.runs[0]?.t0 || 0 }); }
+    if (usd) { const p = projects[s.cwd] ||= { cwd: s.cwd, name, usd: 0, sessions: 0 }; p.usd += usd; p.sessions++; costly.push({ sid: sessionId(s), title: s.title, name, usd, t: s.runs[0]?.t0 || 0 }); }
   }
   return {
     cost: { total: costly.reduce((n, x) => n + x.usd, 0), sessions: costly.length, projects: Object.values(projects).sort((a, b) => b.usd - a.usd), top: costly.sort((a, b) => b.usd - a.usd).slice(0, 8) },

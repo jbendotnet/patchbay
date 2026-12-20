@@ -646,12 +646,13 @@ async function copyCorrections(btn) {
   catch { btn.textContent = 'Copy failed: your browser blocked the clipboard'; }
   setTimeout(() => { btn.textContent = 'Copy them as a list'; }, 2000);
 }
-function failFix(err) {
+const instructionFiles = p => p.hasOpenCode ? 'CLAUDE.md or AGENTS.md' : 'CLAUDE.md';
+function failFix(err, files) {
   const m = /command not found: (\S+)/.exec(err);
-  if (/no matches found/.test(err)) return 'Your shell is zsh, where a glob that matches nothing is an error. Add “Quote globs in shell commands” to the project instructions.';
-  if (m) return `<code>${esc(m[1])}</code> isn't installed on this computer. Tell the agents what to use instead in the project instructions.`;
-  if (/No module named/.test(err)) return 'A Python package is missing from the environment the agents use. Document how to activate the right one.';
-  return 'The agents lack one fact here: the folder, the tool or the flag. Add it to the project instructions.';
+  if (/no matches found/.test(err)) return `Your shell is zsh, where a glob that matches nothing is an error. One line in ${files} fixes it: "Quote globs in shell commands."`;
+  if (m) return `<code>${esc(m[1])}</code> isn't installed on this computer. Tell the agents what to use instead, in ${files}.`;
+  if (/No module named/.test(err)) return `A Python package is missing from the environment the agents use. Say in ${files} how to activate the right one.`;
+  return `The agents lack one fact here: the folder, the tool or the flag. Write it once in ${files} and every session gets it.`;
 }
 function renderPatterns() {
   dirty.patterns = false;
@@ -678,24 +679,27 @@ function renderPatterns() {
       return art(p.cwd, `Your agents re-learned ${esc(p.name)} in ${plural(p.sessions, 'session')}`,
         facts([p.scans.length && `You asked for a scan of the project ${plural(p.scans.length, 'time')}: <b>${p.minutes} min</b> of agent work and ${plural(p.actions, 'action')}.`,
           p.explores.length && `${plural(p.explores.length, 'session')} opened with 10 or more reads and searches.`,
-          md ? `Project instructions last changed on ${day(md)}${p.scansAfter ? `, and you still asked for ${plural(p.scansAfter, 'scan')} after that` : ''}.` : 'No project instructions found.',
+          md ? `Its ${instructionFiles(p)} last changed on ${day(md)}${p.scansAfter ? `, and you still asked for ${plural(p.scansAfter, 'scan')} after that` : ''}.` : `This project has no ${instructionFiles(p)}, so every session starts from zero.`,
           cmp && `Reads and searches in a session's first run: ${p.before.avg} on average before that change, ${p.after.avg} after (${p.before.n} and ${p.after.n} sessions). An indication, not proof: sessions differ.`])
         + (p.files.length ? `<div class="pt-files"><span>Read again in ${p.files[p.files.length - 1][1]}+ sessions</span>${p.files.map(([f, n]) => `<code title="Read in ${n} sessions">${esc(f)}</code>`).join('')}</div>` : '')
-        + fix('Document the files agents keep reading and what each part is for in CLAUDE.md or AGENTS.md.')
+        + fix(p.hasOpenCode ? 'Document the files agents keep reading and what each part is for in CLAUDE.md or AGENTS.md.'
+          : !md ? 'Run <code>/init</code> once in this project, then add what the agents kept looking up.'
+          : p.scansAfter ? 'Its CLAUDE.md is missing what the agents look for. Add what they kept reading and what each part is for.'
+          : 'Check that its CLAUDE.md covers what the agents keep looking up.')
         + evList('r:' + p.cwd, ev, e => e.d));
     });
     const corr = d.corrections.map(c => art(c.cwd, `You corrected the agents ${plural(c.total, 'time')} in ${esc(c.name)}`,
       facts([`That's ${c.total} of your ${c.followups} follow-up prompts in this project (${Math.round(c.total / c.followups * 100)}%). Each one is something the first prompt didn't say.`])
-      + fix(`Read them together: the ones that come back are rules. Put them in the project instructions, or say them in your first prompt. <button class="ghost pt-copy" data-act="pt-copy" data-key="${esc(c.cwd)}">Copy them as a list</button>`)
+      + fix(`Read them together: the ones that come back are rules. Put them in this project's ${instructionFiles(c)}, or say them in your first prompt. <button class="ghost pt-copy" data-act="pt-copy" data-key="${esc(c.cwd)}">Copy them as a list</button>`)
       + evList('c:' + c.cwd, c.items, e => e.prev ? `It had just said: ${plain(e.prev)}` : '', 4)));
     const fails = d.failures.map(f => art(f.cwd, `The same error came back in ${plural(f.sessions, 'session')} of ${esc(f.name)}`,
       `<pre class="pt-err">${esc(f.error)}</pre>` + facts([`${plural(f.times, 'failed command')}, from ${f.cmds.map(c => `<code>${esc(c)}</code>`).join(', ')}.`])
-      + fix(failFix(f.error)) + evList('f:' + f.cwd + f.error, f.items, e => e.error === f.error ? '' : e.error)));
+      + fix(failFix(f.error, instructionFiles(f))) + evList('f:' + f.cwd + f.error, f.items, e => e.error === f.error ? '' : e.error)));
     const prm = d.prompts.map(p => art('', `You sent this ${plural(p.count, 'time')} in ${plural(p.sessions, 'session')}`,
       `<blockquote>${esc(p.text)}</blockquote>` + facts([`In ${p.projects.map(esc).join(', ')}.`])
       + fix('Make it a skill or a slash command: one word, always the same, and it can carry what you usually add afterwards.') + evList('p:' + p.text, p.items, () => '')));
     const sec = (title, why, arts) => arts.length ? `<section class="pt-sec"><h2>${title}<span class="n">${arts.length}</span></h2><p class="pt-why">${why}</p>${arts.join('')}</section>` : '';
-    html += sec('Re-learning the project', 'When agents explore the same project again and again, what they look up belongs in the project instructions.', relearn)
+    html += sec('Re-learning the project', `Every new session starts from zero. When agents explore the same project again and again, what they look up belongs in its CLAUDE.md${d.relearn.some(p => p.hasOpenCode) ? ' or, for OpenCode, AGENTS.md' : ''}.`, relearn)
       + sec('What you keep correcting', 'A follow-up that sets the agent straight. Matched on how it starts ("no", "actually", "instead"…), so some may be false: judge them by reading.', corr)
       + sec('Errors that keep coming back', 'The same error in several sessions usually means the agents lack one fact about this computer or project.', fails)
       + sec('Prompts you keep sending', 'Long requests you type again and again.', prm);
@@ -832,7 +836,7 @@ function liveVM(x, lead) {
   return { id: x.id, lead, title: title(x), status: st, role: lead ? (x.kind === 'subagent' ? 'This helper' : 'Lead agent') : 'Helper',
     sub: st === 'working' && t0 ? `working for ${dur(Date.now() - t0)}` : (STATUS_WORD[st] || st).toLowerCase(),
     now: sentence(x), items: ticksFrom(evs, 3, Infinity, st === 'working'),
-    meta: [plural(x.tools, 'action'), kids ? plural(kids, 'helper') : '', Object.keys(x.background || {}).length ? `${Object.keys(x.background).length} in the background` : '', shortModel(x.model), x.ctx ? `${kfmt(x.ctx)} context` : ''].filter(Boolean) };
+    meta: [x.tools != null && plural(x.tools, 'action'), kids ? plural(kids, 'helper') : '', Object.keys(x.background || {}).length ? `${Object.keys(x.background).length} in the background` : '', shortModel(x.model), x.ctx ? `${kfmt(x.ctx)} context` : ''].filter(Boolean) };
 }
 // An agent as it was at moment t of a replay.
 const ctxAt = past => { const c = [...past].reverse().find(e => e.k === 'use')?.c; return c ? `${kfmt(c)} context` : ''; };
@@ -1053,7 +1057,7 @@ function panelInfo() {
   if (!S.full.has(id)) loadFull(id);
   const evs = S.events.get(id) || [], st = effective(x);
   return { title: title(x), body: `<div data-status="${st}"><p class="status-line">${esc(sentence(x))}</p></div>${leadOf(x)?.term ? `<p>${termBtn(leadOf(x))}</p>` : ''}
-    <dl>${x.model ? `<dt>Model</dt><dd>${esc(shortModel(x.model))}</dd>` : ''}<dt>Actions</dt><dd>${x.tools}</dd><dt>Memory used</dt><dd>${kfmt(x.ctx)} tokens</dd><dt>Started</dt><dd>${esc(origin(x))}</dd><dt>Folder</dt><dd title="${esc(x.cwd)}">${esc(x.cwd || '')}</dd>${x.sid ? `<dt>Session</dt><dd>${esc(x.sid)}</dd>` : ''}</dl>
+    <dl>${x.model ? `<dt>Model</dt><dd>${esc(shortModel(x.model))}</dd>` : ''}${x.tools != null ? `<dt>Actions</dt><dd>${x.tools}</dd>` : ''}<dt>Memory used</dt><dd>${kfmt(x.ctx)} tokens</dd><dt>Started</dt><dd>${esc(origin(x))}</dd><dt>Folder</dt><dd title="${esc(x.cwd)}">${esc(x.cwd || '')}</dd>${x.sid ? `<dt>Session</dt><dd>${esc(x.sid)}</dd>` : ''}</dl>
     <h3>Its latest turn, step by step</h3>${turnOf(evs).some(e => e.k === 'tool') ? stepsHtml(turnOf(evs)) : '<p class="help">No actions in its latest turn.</p>'}
     <hr class="divider"><h3>Conversation</h3>${convo(evs) || '<p class="help">No messages yet.</p>'}` };
 }

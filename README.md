@@ -2,7 +2,7 @@
 
 See what your Claude Code, Codex and OpenCode agents are doing, live: every session, the helpers (subagents) it started, the tools and commands each one is running, and what it is waiting for. Replay any prompt you sent as an animation, and find the work your agents keep redoing from one session to the next.
 
-Patchbay has no npm dependencies. It reads local Claude Code and Codex transcripts and uses the OpenCode CLI to read sessions from the local service. It never starts, stops or changes an agent. Its one action is bringing forward a Claude Code terminal on macOS.
+Patchbay has no npm dependencies. It reads local Claude Code and Codex transcripts and uses the OpenCode CLI to read sessions from the local service. It never starts, stops or changes an agent, and nothing leaves your machine. Its one action is bringing forward a Claude Code terminal on macOS.
 
 ![A lead agent hands work to three helpers, one of which starts its own helper; their tools, shell commands and a background test suite light up as they run](docs/media/videos/02-live-team.gif)
 
@@ -63,7 +63,7 @@ Each agent card shows the context of its last response, and each step in the pan
 
 **Step details.** Click a card to see an agent's steps and conversation, a tool's calls, or how a process ended. Click a step for its command and output. Long commands and output are clipped with an ellipsis.
 
-**OpenCode live and replay.** Live cards show the latest 16 messages plus the latest prompt. The action count includes distinct calls Patchbay has seen since startup. Replay reads the full history, including helpers resumed across prompts.
+**OpenCode live and replay.** Live cards show the latest 16 messages plus the latest prompt, so they omit the session action count. Replay reads the full history, including helpers resumed across prompts.
 
 ![Opening an agent, one of its steps, its Terminal tool and a background command](docs/media/videos/03-details.gif)
 
@@ -105,7 +105,7 @@ Your transcripts hold your prompts, your code and whatever your agents read, so 
 - It listens on `127.0.0.1` only, and answers only to `localhost` (this blocks DNS rebinding).
 - It refuses anything but reads, except **Go to its terminal**, which only Patchbay's own page can ask for. It brings a window forward and never types into it. It also refuses requests made by other websites open in your browser.
 - The page runs only its own script (a strict Content Security Policy), and all transcript text is escaped before display.
-- OpenCode reads use `opencode api get` against the local service, including its event stream. Patchbay stores session data in memory. Your browser only remembers your view (selected session, folded projects, zoom).
+- It makes no network requests of its own and writes nothing to disk. When `opencode` is installed and the local service is running, Patchbay runs `opencode api get` against that service on `127.0.0.1`, including for its event stream. Your browser only remembers your view (selected session, folded projects, zoom).
 
 Do not expose its port to a network: anyone who can reach it can read your transcripts.
 

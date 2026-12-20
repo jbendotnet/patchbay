@@ -873,10 +873,7 @@ function route(req, res) {
 function publishOpenCode(data, initial) {
   if (initial && agents.has(data.id)) return;
   const a = ensureAgent(data.id, data);
-  // Snapshots overlap and can repeat after reconnect. Count each observed call once.
-  const ids = new Set(a.events.filter(e => e.k === 'tool').map(e => e.callId || e.id));
-  for (const id of ids) if (!a._toolIds?.has(id)) a.tools++;
-  a._toolIds = ids;
+  a.tools = null; // The live window cannot give a session total.
   a.events = recent(a, MAX_EVENTS);
   if (clients.size) pendEv.set(a.id, a.events);
 }
